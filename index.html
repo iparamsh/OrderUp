@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Friday Night Rush — OrderUp Prototype</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="app">
+
+  <!-- HUD -->
+  <div id="hud" class="hidden">
+    <div class="hud-item">
+      <span class="hud-label">Shift Clock</span>
+      <span id="stat-clock" class="hud-value">0:00</span>
+    </div>
+    <div class="hud-item">
+      <span class="hud-label">Satisfaction</span>
+      <div class="meter"><div id="meter-satisfaction" class="meter-fill good"></div></div>
+      <span id="stat-satisfaction" class="hud-value">100%</span>
+    </div>
+    <div class="hud-item">
+      <span class="hud-label">Tables Served</span>
+      <span id="stat-served" class="hud-value">0</span>
+    </div>
+    <div class="hud-item">
+      <span class="hud-label">Errors</span>
+      <span id="stat-errors" class="hud-value">0</span>
+    </div>
+    <div class="hud-item">
+      <span class="hud-label">Safety Violations</span>
+      <span id="stat-safety" class="hud-value">0</span>
+    </div>
+  </div>
+
+  <!-- Screens render here -->
+  <div id="screen"></div>
+
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
