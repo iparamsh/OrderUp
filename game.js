@@ -1,139 +1,82 @@
 /* ==========================================================================
-   Friday Night Rush — OrderUp prototype
-   Top-down walk-around restaurant simulator. WASD/arrows move the server
-   around the floor; E interacts with whatever's nearby. You carry one plate
-   at a time from the expo counter to the matching table — no clicking menus,
-   just movement and timing. Food-safety scenarios from the 11/17 thread
-   interrupt physically, where they'd actually happen, and can recur
-   (subject to SCENARIO_COOLDOWN) rather than firing just once per shift:
-     - Temperature call fires when a ticket finishes cooking at the expo
-     - Handwashing call fires when you grab a ticket off the expo
-     - Allergy call fires when you walk up to take an order
-   Customers decide their own order on arrival — the server doesn't pick.
+   Order Up! — "Friday Night Rush"
+   Top-down walk-around restaurant simulator. WASD/arrows/E are optional
+   desktop shortcuts; tap/click drives everything else, including movement.
+   You carry one plate at a time from the expo counter to the matching
+   table. Scripted story beats (see story.js) replace the old random
+   food-safety pop-ups — each one fires once, hooked into the existing
+   interactions (openOrderFlow, onExpoInteract, onSinkInteract,
+   deliverToTable, settleCheck). The safety score stays hidden until the
+   Inspector's Report at the end of the shift.
    ========================================================================== */
 
 const CANVAS_W = 800, CANVAS_H = 480;
 const PLAYER_SIZE = 28;
 const SPEED = 190; // px/sec
-const SPRINT_MULTIPLIER = 1.6; // held Shift
+const SPRINT_MULTIPLIER = 1.6; // held Shift (keyboard only — no sprint on touch)
 const STAMINA_MAX = 100;
-const STAMINA_DRAIN_PER_SEC = 70;    // empties in ~1.4s of sprinting
-const STAMINA_RECOVER_PER_SEC = 28;  // refills in ~3.6s at rest
-const STAMINA_RESUME_THRESHOLD = 35; // must recover to here before sprinting again
+const STAMINA_DRAIN_PER_SEC = 70;
+const STAMINA_RECOVER_PER_SEC = 28;
+const STAMINA_RESUME_THRESHOLD = 35;
 
-const SHIFT_DURATION = 120;   // seconds per shift
-const SPAWN_MIN = 5, SPAWN_MAX = 10;    // seconds an empty table waits before a new party sits
-const COOK_MIN = 5, COOK_MAX = 9;       // seconds a ticket takes to cook
-const EAT_MIN = 8, EAT_MAX = 14;        // seconds a party spends eating
-const GRACE = 9;              // seconds before a neglected table/ticket starts costing satisfaction
-const MAX_WAIT = 30;          // seconds before a neglected table/ticket forces a bad outcome
-const DECAY_PER_SEC = 0.6;    // satisfaction lost per second while neglected past GRACE
+const SPAWN_MIN = 4, SPAWN_MAX = 7;     // seconds an empty table waits before a new party sits (shrinks over the shift)
+const COOK_MIN = 4, COOK_MAX = 6;       // seconds a ticket takes to cook
+const EAT_MIN = 5, EAT_MAX = 9;         // seconds a party spends eating
+const GRACE = 7;               // seconds before a neglected table/ticket starts costing tip/safety
+const MAX_WAIT = 20;           // seconds before a neglected table/ticket forces a bad outcome
 const INTERACT_MARGIN = 20;   // how close you need to stand to interact
+const MOVE_ARRIVE_DIST = 6;   // px — close enough to a tap target to stop
 
 const FOOD_OPTIONS = [
   { emoji: '🍔', name: 'Burger' },
   { emoji: '🥗', name: 'Salad' },
-  { emoji: '🍝', name: 'Pasta' }
+  { emoji: '🍝', name: 'Pasta' },
+  { emoji: '🥪', name: 'Chicken Sandwich' }
 ];
-
-const SCENARIO_SECONDS = 25;      // time to decide, up from the 15s playtesters found too tight
-const SCENARIO_COOLDOWN = 20000;  // ms — same category can fire again after this instead of only once per shift
-
-const SCENARIOS = {
-  temperature: {
-    tag: "Time & Temperature",
-    variants: [
-      { situation: "A ticket's done, but it's been sitting under the heat lamp a while — probe reads 128°F.",
-        choices: [
-          { text: "Send it out — it hasn't been sitting that long.", correct: false,
-            feedback: "Time isn't the only factor — hot-held food must stay ≥135°F. At 128°F it's already in the danger zone.",
-            effects: { satisfaction: +3, errors: 0, safety: 1 } },
-          { text: "Have the kitchen rapid-reheat it past 165°F first.", correct: true,
-            feedback: "Correct — below 135°F, it gets reheated past 165°F or tossed, never served as-is.",
-            effects: { satisfaction: -3, errors: 0, safety: 0 } }
-        ] },
-      { situation: "Another plate's been sitting since the rush started — probe reads 119°F this time.",
-        choices: [
-          { text: "It's only a few degrees off — plate it up.", correct: false,
-            feedback: "A few degrees still matters — hot-held food has to stay at 135°F or above, no exceptions for \"close enough.\"",
-            effects: { satisfaction: +3, errors: 0, safety: 1 } },
-          { text: "Send it back to get reheated above 165°F.", correct: true,
-            feedback: "Correct — once it drops below 135°F, it needs to clear 165°F again before it goes out.",
-            effects: { satisfaction: -3, errors: 0, safety: 0 } }
-        ] }
-    ]
-  },
-  allergy: {
-    tag: "Allergy Flag",
-    variants: [
-      { situation: "Mid-order, the guest mentions a tree-nut allergy — tonight's special shares prep space with pine-nut pesto.",
-        choices: [
-          { text: "Mention it to the cook verbally on your way past.", correct: false,
-            feedback: "Verbal, in-passing warnings get lost in a loud kitchen — allergies belong on the ticket, not just spoken once.",
-            effects: { satisfaction: +1, errors: 1, safety: 1 } },
-          { text: "Write it on the ticket and confirm cross-contact with the chef.", correct: true,
-            feedback: "Correct — documenting it on the ticket creates a record and gets a second set of eyes on it.",
-            effects: { satisfaction: -1, errors: 0, safety: 0 } }
-        ] },
-      { situation: "A different table flags a shellfish allergy while ordering — tonight's special is finished with a shrimp stock reduction.",
-        choices: [
-          { text: "Tell the guest it should be fine and put the order in as normal.", correct: false,
-            feedback: "\"Should be fine\" isn't a food-safety answer — an allergy needs to be documented and checked, not assumed away.",
-            effects: { satisfaction: +1, errors: 1, safety: 1 } },
-          { text: "Write it on the ticket and flag it with the chef before it's cooked.", correct: true,
-            feedback: "Correct — same rule every time: it goes on the ticket and gets a second set of eyes before it hits the pan.",
-            effects: { satisfaction: -1, errors: 0, safety: 0 } }
-        ] }
-    ]
-  },
-  handwash: {
-    tag: "Handwashing Check",
-    variants: [
-      { situation: "You reach for the ticket — a note's taped over the sink: water heater's dead, cold water only.",
-        choices: [
-          { text: "Use hand sanitizer at the station instead.", correct: false,
-            feedback: "Sanitizer supplements handwashing, it doesn't replace it — looks responsible, isn't correct protocol.",
-            effects: { satisfaction: +1, errors: 0, safety: 1 } },
-          { text: "Flag your manager, use the bar sink first.", correct: true,
-            feedback: "Correct — no usable handwash station means you stop and find another approved one, and the manager needs to know.",
-            effects: { satisfaction: -4, errors: 0, safety: 0 } }
-        ] },
-      { situation: "You come back to the sink mid-rush and someone's splashed raw chicken juice across the handle and faucet.",
-        choices: [
-          { text: "Wipe it down with a towel and wash up as usual.", correct: false,
-            feedback: "A towel wipe doesn't sanitize raw-poultry contact on a handwash station — it needs a proper clean before it's used.",
-            effects: { satisfaction: +1, errors: 0, safety: 1 } },
-          { text: "Use the other approved sink and flag this one for a proper clean.", correct: true,
-            feedback: "Correct — switch to a clean, approved station and get the contaminated one sanitized before anyone else touches it.",
-            effects: { satisfaction: -2, errors: 0, safety: 0 } }
-        ] }
-    ]
-  }
-};
 
 function randomFood() { return FOOD_OPTIONS[Math.floor(Math.random() * FOOD_OPTIONS.length)]; }
 
-function shuffledChoices(choices) {
-  const arr = choices.slice();
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
+/* ---------------------------------------------------------------------- */
+/* Story clock — FRI 4:45 PM (pre-shift) to FRI 8:10 PM (report)         */
+/* ---------------------------------------------------------------------- */
+
+const STORY_START_MIN = 16 * 60 + 45;  // 4:45 PM
+const FLOOR_OPEN_MIN = 17 * 60;        // 5:00 PM
+const REPORT_MIN = 20 * 60 + 10;       // 8:10 PM
+const STORY_MINUTES_PER_REAL_SECOND = 1.0; // floor (5:00->~7:50 PM, 170 story-min) runs in ~170 real seconds
+
+function parseStoryTime(str) {
+  const m = str && str.match(/(\d+):(\d+)\s*(AM|PM)/i);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  const ap = m[3].toUpperCase();
+  if (ap === 'PM' && h !== 12) h += 12;
+  if (ap === 'AM' && h === 12) h = 0;
+  return h * 60 + mm;
 }
 
-function pickScenario(key) {
-  const def = SCENARIOS[key];
-  const variant = def.variants[Math.floor(Math.random() * def.variants.length)];
-  return { tag: def.tag, timerSeconds: SCENARIO_SECONDS, situation: variant.situation, choices: shuffledChoices(variant.choices) };
+function jumpClockTo(minutes) {
+  if (minutes == null) return;
+  state.storyClockMin = Math.max(state.storyClockMin, minutes);
+}
+
+function formatStoryClock(minutes) {
+  const h24 = Math.floor(minutes / 60);
+  const mm = Math.floor(minutes % 60);
+  const h12 = ((h24 % 12) || 12);
+  const ap = h24 >= 12 ? 'PM' : 'AM';
+  return `FRI ${h12}:${String(mm).padStart(2, '0')} ${ap}`;
 }
 
 /* ---------------------------------------------------------------------- */
 /* World objects                                                          */
 /* ---------------------------------------------------------------------- */
 
-const SINK = { x: 40, y: 40, w: 90, h: 60, label: '🚰' };
-const EXPO = { x: 650, y: 40, w: 110, h: 70, label: '🍽️' };
+const SINK = { x: 16, y: 34, w: 76, h: 58, label: '🚰' };
+const THREE_COMP = { x: 104, y: 34, w: 76, h: 58, label: '🧽' };
+const SHELF = { x: 192, y: 34, w: 66, h: 58, label: '🧴' };
+const EXPO = { x: 650, y: 34, w: 110, h: 70, label: '🍽️' };
 
 const PARTY_COLORS = [
   { skin: '#e8b98c', shirt: '#4caf79' },
@@ -150,34 +93,57 @@ const STARS = Array.from({ length: 40 }, () => ({
 let partySeedCounter = 0;
 function nextPartySeed() { return partySeedCounter++; }
 
+const TABLE_DEFS = [
+  { id: 0, name: 'Table 1', x: 150, y: 150, w: 150, h: 90 },
+  { id: 1, name: 'Table 2', x: 500, y: 150, w: 150, h: 90 },
+  { id: 2, name: 'Table 3', x: 50, y: 300, w: 150, h: 90 },
+  { id: 3, name: 'Table 4', x: 600, y: 300, w: 150, h: 90 },
+  { id: 4, name: 'Table 12', x: 325, y: 300, w: 150, h: 90 }
+];
+
 function createTables() {
   const now = Date.now();
-  return [
-    { id: 0, name: 'Table 1', x: 120, y: 170, w: 130, h: 100, state: 'seated', sinceAt: now, partySeed: nextPartySeed(),
-      pendingOrder: randomFood() },
-    { id: 1, name: 'Table 2', x: 420, y: 170, w: 130, h: 100, state: 'waiting', sinceAt: now, partySeed: nextPartySeed(),
-      orderEmoji: '🍔', orderName: 'Burger', orderPlacedAt: now - 2000, cookReadyAt: now + 6000, ticketCreated: false },
-    { id: 2, name: 'Table 3', x: 120, y: 330, w: 130, h: 100, state: 'seated', sinceAt: now, partySeed: nextPartySeed(),
-      pendingOrder: randomFood() },
-    { id: 3, name: 'Table 4', x: 420, y: 330, w: 130, h: 100, state: 'empty', sinceAt: now,
-      spawnAt: now + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000 }
-  ];
+  return TABLE_DEFS.map(def => {
+    const locked = def.name === 'Table 12'; // only Beat 4 seats this one
+    const t = { ...def, locked, maxNeglect: 0 };
+    if (locked) {
+      t.state = 'locked'; t.sinceAt = now; t.spawnAt = Infinity;
+    } else {
+      t.state = 'empty'; t.sinceAt = now; t.spawnAt = now + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000;
+    }
+    return t;
+  });
 }
 
 /* ---------------------------------------------------------------------- */
 /* State                                                                  */
 /* ---------------------------------------------------------------------- */
 
-const state = {
-  satisfaction: 100, errors: 0, safety: 0, tablesServed: 0,
-  ticketTimes: [], shiftEndTime: 0, paused: false, pauseStart: 0,
-  running: false, lastLog: ''
-};
+const state = {};
+
+function resetRunState() {
+  Object.assign(state, {
+    running: false, paused: false, pauseStart: 0, lastLog: '',
+    safety: 0, mistakes: [], overcautious: [], hiddenReveals: [],
+    tips: 0, tipsFrozen: false, tablesServed: 0, ticketTimes: [],
+    storyClockMin: STORY_START_MIN, servicePaused: false, restaurantClosed: false,
+    cookTimeMultiplier: 1, handsNeedWashing: false,
+    beat3m1Done: false, beat3m2Done: false, beat3m3Done: false,
+    beat3m4Pending: false, beat3m4Done: false,
+    beat4Seated: false, beat4Done: false, beat4PassDone: false, beat4ReactionDone: false,
+    beat6Done: false, beat6WrongPathPending: false,
+    pendingPassEvent: null,
+    choiceLog: [], miniGameLog: [],
+    preTestAnswers: null, preTestScore: null, postTestAnswers: null, postTestScore: null,
+    runId: 'run_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+  });
+}
+resetRunState();
 
 let tables = [];
+let table12 = null;
 let ticketQueue = [];
-let player = { x: 370, y: 420, carrying: null, stamina: STAMINA_MAX, exhausted: false };
-let lastScenarioAt = { temperature: -Infinity, allergy: -Infinity, handwash: -Infinity };
+let player = { x: 370, y: 420, carrying: null, stamina: STAMINA_MAX, exhausted: false, moveTarget: null, moveQueue: [] };
 let canvasEl = null, ctx = null;
 let lastFrame = performance.now();
 const keysDown = new Set();
@@ -192,20 +158,41 @@ const hudEl = document.getElementById('hud');
 function render(html) { screenEl.innerHTML = html; }
 function clamp(n, min, max) { return Math.max(min, Math.min(max, n)); }
 function randBetween(min, max) { return min + Math.random() * (max - min); }
-function formatTime(totalSeconds) {
-  const s = Math.max(0, Math.round(totalSeconds));
-  const m = Math.floor(s / 60);
-  return `${m}:${String(s % 60).padStart(2, '0')}`;
-}
 function rectsOverlap(a, b) {
   return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 }
 function expand(rect, m) { return { x: rect.x - m, y: rect.y - m, w: rect.w + m * 2, h: rect.h + m * 2 }; }
+
+// Tables draw as an inset ellipse (see drawTable), not their full x/y/w/h
+// bounding box — collision uses this tighter rect so the solid area matches
+// what's actually visible, instead of blocking the open-looking corners.
+function tableSolidRect(t) { return { x: t.x + 6, y: t.y + 14, w: t.w - 12, h: t.h - 28 }; }
 function playerRect() { return { x: player.x, y: player.y, w: PLAYER_SIZE, h: PLAYER_SIZE }; }
 function logEvent(msg) { state.lastLog = msg; }
 
-function canTriggerScenario(key) { return Date.now() - lastScenarioAt[key] > SCENARIO_COOLDOWN; }
-function markScenarioTriggered(key) { lastScenarioAt[key] = Date.now(); }
+function addMistake(beat, what, rule) { state.mistakes.push({ beat, what, rule }); }
+function addOvercautious(beat, what, rule) { state.overcautious.push({ beat, what, rule }); }
+function addHiddenReveal(text) { if (!state.hiddenReveals.includes(text)) state.hiddenReveals.push(text); }
+function logChoice(beat, panel, pickIndex, extra) {
+  state.choiceLog.push(Object.assign({
+    runId: state.runId, beat, panel,
+    pick: pickIndex == null ? null : LETTERS[pickIndex],
+    storyTime: state.storyClockMin, realTimestamp: Date.now()
+  }, extra || {}));
+}
+function logMiniGame(beat, panel, result) {
+  state.miniGameLog.push({ runId: state.runId, beat, panel, result, storyTime: state.storyClockMin, realTimestamp: Date.now() });
+}
+
+function ticketsWaiting() {
+  if (state.servicePaused) return 0;
+  return tables.filter(t => !t.locked && (t.state === 'seated' || t.state === 'waiting')).length;
+}
+
+function addTip(amount) {
+  if (state.tipsFrozen) return;
+  state.tips = Math.max(0, state.tips + amount);
+}
 
 function showToast(message) {
   const root = document.getElementById('toast-root');
@@ -228,17 +215,80 @@ function clearOverlay() { const el = document.getElementById('overlay-root'); if
 
 function updateHud() {
   hudEl.classList.remove('hidden');
-  const remaining = state.running ? (state.shiftEndTime - Date.now()) / 1000 : 0;
-  document.getElementById('stat-clock').textContent = formatTime(remaining);
-  document.getElementById('stat-satisfaction').textContent = `${clamp(Math.round(state.satisfaction), 0, 100)}%`;
-  document.getElementById('stat-served').textContent = state.tablesServed;
-  document.getElementById('stat-errors').textContent = state.errors;
-  document.getElementById('stat-safety').textContent = state.safety;
+  document.getElementById('stat-clock').textContent = formatStoryClock(state.storyClockMin);
+  document.getElementById('stat-tips').textContent = `$${Math.round(state.tips)}${state.tipsFrozen ? ' (frozen)' : ''}`;
+  document.getElementById('stat-tickets').textContent = String(ticketsWaiting());
+}
 
-  const fill = document.getElementById('meter-satisfaction');
-  const pct = clamp(state.satisfaction, 0, 100);
-  fill.style.width = `${pct}%`;
-  fill.className = 'meter-fill ' + (pct >= 70 ? 'good' : pct >= 40 ? 'warn' : 'bad');
+/* ---------------------------------------------------------------------- */
+/* Generic story-panel engine (reuses the overlay modal)                  */
+/* ---------------------------------------------------------------------- */
+
+function renderFiguresHTML(figures) {
+  if (!figures || !figures.length) return '';
+  return `<div class="figure-row">${figures.map(f => `
+    <div class="figure${f.small ? ' small' : ''}">
+      <div class="figure-shape"></div>
+      <div class="figure-name">${f.name}</div>
+    </div>`).join('')}</div>`;
+}
+
+function renderSpeechHTML(speech) {
+  if (!speech) return '';
+  return `<div class="speech-bubble"><span class="speaker-name">${speech.speaker}</span><p>${speech.text}</p></div>`;
+}
+
+function renderDashedBoxesHTML(dashed) {
+  if (!dashed || !dashed.length) return '';
+  return `<div class="dashed-row">${dashed.map((d, i) => `
+    <div class="dashed-box">
+      <div class="dashed-label">${d.label}</div>
+      <div class="dashed-caption">${d.caption || ''}${d.note ? ` <button class="reveal-btn" data-reveal="${i}" type="button">*</button>` : ''}</div>
+      ${d.hidden ? `<div class="dashed-hidden" id="dashed-hidden-${i}" style="display:none">${d.hidden}</div>` : ''}
+    </div>`).join('')}</div>`;
+}
+
+/**
+ * panel: { time?, figures?, speech?, dashed?, prompt?, choices?: string[] }
+ * onAdvance(choiceIndexOrNull)
+ */
+function showPanel(panel, onAdvance) {
+  if (panel.time) jumpClockTo(parseStoryTime(panel.time));
+  updateHud();
+  ensureOverlayRoot();
+  const root = document.getElementById('overlay-root');
+  const hasChoices = !!(panel.choices && panel.choices.length);
+  root.innerHTML = `
+    <div class="modal-overlay" id="story-overlay">
+      <div class="card modal-card story-card">
+        ${panel.time ? `<div class="story-time">${panel.time}</div>` : ''}
+        <div class="story-body">
+          ${renderFiguresHTML(panel.figures)}
+          <div class="story-right">${renderSpeechHTML(panel.speech)}</div>
+        </div>
+        ${renderDashedBoxesHTML(panel.dashed)}
+        ${panel.prompt ? `<p class="story-prompt">${panel.prompt}</p>` : ''}
+        ${hasChoices
+          ? `<div class="choice-list">${panel.choices.map((c, i) => `<button class="btn choice-btn" data-i="${i}" type="button">${LETTERS[i]}. ${c}</button>`).join('')}</div>`
+          : `<div class="tap-hint">Tap to continue &#9656;</div>`}
+      </div>
+    </div>`;
+
+  root.querySelectorAll('.reveal-btn').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const el = document.getElementById('dashed-hidden-' + btn.dataset.reveal);
+      if (el) el.style.display = 'block';
+    };
+  });
+
+  if (hasChoices) {
+    root.querySelectorAll('.choice-btn').forEach(btn => {
+      btn.onclick = (e) => { e.stopPropagation(); clearOverlay(); onAdvance(Number(btn.dataset.i)); };
+    });
+  } else {
+    document.getElementById('story-overlay').onclick = () => { clearOverlay(); onAdvance(null); };
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -246,55 +296,145 @@ function updateHud() {
 /* ---------------------------------------------------------------------- */
 
 function screenIntro() {
+  resetRunState();
   state.running = false;
   hudEl.classList.add('hidden');
   render(`
     <div class="card">
-      <span class="tag">Prototype</span>
-      <h1>Friday Night Rush</h1>
-      <p class="dim">You're a new server at Maple &amp; Main for one dinner shift.</p>
-      <p>Pre-shift, the owner warns the staff: one failed inspection is already on file this year. Another one this week
-      and the restaurant could lose its permit.</p>
+      <span class="tag">Order Up!</span>
+      <h1>Order Up!</h1>
+      <p class="dim">Serve fast, serve safe.</p>
+      <p><strong>Friday Night Rush</strong> — you're a server at Maple &amp; Main, a sit-down restaurant in
+      King County, Washington. It's Friday, and the dinner rush runs roughly 5–8 PM. The restaurant already
+      has one bad health inspection on record, and an inspector could walk in any night this week.</p>
 
       <div class="tutorial-box">
         <h2 style="margin-top:0">How a Table Works</h2>
         <ol class="tutorial-list">
-          <li>Walk up to a seated table (💭) and press <strong>E</strong> to take their order.</li>
-          <li>When a plate's ready, a pop-up will tell you — head to the expo counter (🔔) and press <strong>E</strong> to grab it.</li>
-          <li>Carry it to the matching table and press <strong>E</strong> to deliver. You can only carry one plate at a time.</li>
-          <li>Once they're done eating (🧾), press <strong>E</strong> again to bring the check and turn the table.</li>
+          <li>Tap a seated table (💭) to take their order — or walk up and press <strong>E</strong>.</li>
+          <li>When a plate's ready, tap the expo counter (🔔) to grab it.</li>
+          <li>Carry it to the matching table and tap to deliver. You can only carry one plate at a time.</li>
+          <li>Once they're done eating (🧾), tap the table again to bring the check and turn it.</li>
         </ol>
-        <p class="dim" style="margin-bottom:0">Food-safety check-ins can interrupt at any of those moments — answer before
-        the timer runs out. They can come back more than once a shift, so don't expect to clear them for good.</p>
+        <p class="dim" style="margin-bottom:0">A few moments tonight will interrupt with a choice. Take your
+        time — the floor pauses while you decide.</p>
       </div>
 
-      <p>Walk the floor with <strong>WASD</strong> or the arrow keys — hold <strong>Shift</strong> to sprint.</p>
+      <p>Tap where you want to go, or walk with <strong>WASD</strong> / the arrow keys and hold
+      <strong>Shift</strong> to sprint on desktop.</p>
       <button class="btn btn-primary" id="start-btn">Start Shift</button>
     </div>
   `);
-  document.getElementById('start-btn').onclick = startShift;
+  document.getElementById('start-btn').onclick = () => {
+    screenTest('pre', (answers) => {
+      state.preTestAnswers = answers;
+      state.preTestScore = answers.filter((a, i) => a === TEST_QUESTIONS[i].correct).length;
+      runBeat1(openFloor);
+    });
+  };
 }
+
+/* ---------------------------------------------------------------------- */
+/* Pre/post test                                                          */
+/* ---------------------------------------------------------------------- */
+
+function screenTest(mode, onDone) {
+  let idx = 0;
+  const answers = [];
+  function showQ() {
+    if (idx >= TEST_QUESTIONS.length) { onDone(answers); return; }
+    const q = TEST_QUESTIONS[idx];
+    render(`
+      <div class="card">
+        <span class="tag">${mode === 'pre' ? 'Pre-Shift Quiz' : 'Post-Shift Quiz'} &middot; ${idx + 1}/${TEST_QUESTIONS.length}</span>
+        <h1 style="font-size:1.3rem">${q.q}</h1>
+        <div class="choice-list">
+          ${q.choices.map((c, i) => `<button class="btn choice-btn" data-i="${i}" type="button">${LETTERS[i]}. ${c}</button>`).join('')}
+        </div>
+      </div>
+    `);
+    screenEl.querySelectorAll('.choice-btn').forEach(btn => {
+      btn.onclick = () => { answers.push(Number(btn.dataset.i)); idx += 1; showQ(); };
+    });
+  }
+  showQ();
+}
+
+/* ---------------------------------------------------------------------- */
+/* Beat 1 — Pre-shift: Sick Coworkers (4:45–4:52 PM)                      */
+/* ---------------------------------------------------------------------- */
+
+function runBeat1(onComplete) {
+  render(''); // the pre-shift dialogue plays on a clear base layer, not the last quiz question
+  ensureOverlayRoot();
+  showPanel(BEAT1.p1, () => {
+    showPanel(BEAT1.p2, () => {
+      showPanel(BEAT1.p3, (pick) => {
+        logChoice('beat1', 'p3', pick, { correct: pick === BEAT1.p3.correctIndex });
+        if (pick === BEAT1.p3.correctIndex) {
+          showPanel(BEAT1.p4_manager, () => {
+            beat1Marco(onComplete);
+          });
+        } else {
+          showPanel(BEAT1.p5_nothing, () => {
+            const m = (pick === 1) ? BEAT1.mistakeB : BEAT1.mistakeAC;
+            addMistake('beat1', m.what, m.rule);
+            addHiddenReveal(BEAT1.hiddenReveal);
+            beat1Marco(onComplete);
+          });
+        }
+      });
+    });
+  });
+}
+
+function beat1Marco(onComplete) {
+  showPanel(BEAT1.p6, () => {
+    showPanel(BEAT1.p7, (pick) => {
+      logChoice('beat1', 'p7', pick, { correct: pick === BEAT1.p7.correctIndex });
+      if (pick === BEAT1.p7.correctIndex) {
+        onComplete();
+      } else {
+        showPanel(BEAT1.p8_manager, () => {
+          state.cookTimeMultiplier = 1.3;
+          addOvercautious('beat1', BEAT1.overcautiousMarco.what, BEAT1.overcautiousMarco.rule);
+          onComplete();
+        });
+      }
+    });
+  });
+}
+
+/* ---------------------------------------------------------------------- */
+/* Beat 2 — PLACEHOLDER. Not storyboarded yet — do not invent content.    */
+/* Would sit between Beat 1 (pre-shift, ends ~5:00 PM) and Beat 3 (starts  */
+/* ~5:25 PM). When storyboarded: add its dialogue/choices to story.js as  */
+/* BEAT2, add a runBeat2(table) driver here following the same shape as   */
+/* runBeat3Moment1, and hook it into whichever interaction its storyboard */
+/* specifies (openOrderFlow / onExpoInteract / onSinkInteract / etc.),    */
+/* gated on a `FRI h:mm PM` story-clock window like the other beats.      */
+/* ---------------------------------------------------------------------- */
 
 /* ---------------------------------------------------------------------- */
 /* Shift setup                                                            */
 /* ---------------------------------------------------------------------- */
 
-function startShift() {
-  Object.assign(state, {
-    satisfaction: 100, errors: 0, safety: 0, tablesServed: 0,
-    ticketTimes: [], shiftEndTime: Date.now() + SHIFT_DURATION * 1000,
-    paused: false, running: true, lastLog: "Service has started."
-  });
-  lastScenarioAt = { temperature: -Infinity, allergy: -Infinity, handwash: -Infinity };
+function openFloor() {
+  jumpClockTo(FLOOR_OPEN_MIN);
+  state.running = true;
+  state.paused = false;
+  state.lastLog = 'Service has started.';
   partySeedCounter = 0;
   tables = createTables();
+  table12 = tables.find(t => t.name === 'Table 12');
   ticketQueue = [];
-  player = { x: 370, y: 420, carrying: null, stamina: STAMINA_MAX, exhausted: false };
+  player = { x: 370, y: 420, carrying: null, stamina: STAMINA_MAX, exhausted: false, moveTarget: null, moveQueue: [] };
 
   ensureOverlayRoot();
   render(`
     <div class="game-wrap">
-      <div class="controls-hint">WASD / Arrows to move &middot; Shift to sprint &middot; E to interact</div>
+      <div class="controls-hint">Tap where you want to go &middot; Tap a table, the expo or the sink to use it
+        &middot; Keyboard: WASD/Arrows, Shift to sprint, E to interact</div>
       <div class="game-log" id="game-log"></div>
       <div class="canvas-stage">
         <canvas id="game-canvas" width="${CANVAS_W}" height="${CANVAS_H}"></canvas>
@@ -304,28 +444,31 @@ function startShift() {
   `);
   canvasEl = document.getElementById('game-canvas');
   ctx = canvasEl.getContext('2d');
+  wireCanvasPointer();
   lastFrame = performance.now();
   updateHud();
 }
 
 /* ---------------------------------------------------------------------- */
-/* Pause / resume (scenario modals & order picker stop the world fairly)  */
+/* Pause / resume                                                         */
 /* ---------------------------------------------------------------------- */
 
 function pauseWorld() {
+  if (state.paused) return;
   state.paused = true;
   state.pauseStart = Date.now();
 }
 function resumeWorld() {
+  if (!state.paused) return;
   const pausedMs = Date.now() - state.pauseStart;
-  state.shiftEndTime += pausedMs;
   tables.forEach(t => {
     t.sinceAt += pausedMs;
     ['cookReadyAt', 'eatReadyAt', 'spawnAt', 'orderPlacedAt'].forEach(k => {
-      if (t[k]) t[k] += pausedMs;
+      if (t[k] && t[k] !== Infinity) t[k] += pausedMs;
     });
   });
   ticketQueue.forEach(tk => { tk.readyAt += pausedMs; });
+  if (state.pendingPassEvent) state.pendingPassEvent.deadline += pausedMs;
   state.paused = false;
 }
 
@@ -337,7 +480,7 @@ const MOVE_KEYS = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arr
 
 window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
-  if (MOVE_KEYS.includes(k)) { keysDown.add(k); e.preventDefault(); }
+  if (MOVE_KEYS.includes(k)) { keysDown.add(k); player.moveTarget = null; player.moveQueue = []; e.preventDefault(); }
   if (k === 'shift') keysDown.add('shift');
   if (k === 'e') {
     if (!keysDown.has('e')) tryInteract();
@@ -346,8 +489,161 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => { keysDown.delete(e.key.toLowerCase()); });
 
+function toCanvasCoords(clientX, clientY) {
+  const rect = canvasEl.getBoundingClientRect();
+  const scaleX = CANVAS_W / rect.width, scaleY = CANVAS_H / rect.height;
+  return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+}
+
+function pointInRect(pt, r) { return pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h; }
+
+function cookPassRect() {
+  return { x: EXPO.x - 20, y: EXPO.y + EXPO.h + 2, w: EXPO.w + 40, h: 40 };
+}
+
+function wireCanvasPointer() {
+  canvasEl.addEventListener('pointerdown', (e) => {
+    if (!state.running) return;
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+    if (state.pendingPassEvent && !state.pendingPassEvent.resolved && pointInRect(pt, cookPassRect())) {
+      resolvePassEvent(true);
+      return;
+    }
+    if (state.paused) return;
+    const obj = objectAt(pt);
+    if (obj) setMovePath(obj.cx, obj.cy, obj.interact);
+    else setMovePath(pt.x, pt.y, null);
+  });
+}
+
+/* ---------------------------------------------------------------------- */
+/* Lightweight grid pathfinding for tap-to-move                          */
+/* The floor's two table rows sit close enough together that a straight   */
+/* line toward a tapped target can cut through an obstacle with no clean  */
+/* per-axis slide around it. A coarse BFS over a 20px grid, simplified by */
+/* line-of-sight, keeps movement feeling straight-line while guaranteeing */
+/* taps on any unlocked object are actually reachable.                    */
+/* ---------------------------------------------------------------------- */
+
+const GRID_CELL = 20;
+const GRID_COLS = CANVAS_W / GRID_CELL;
+const GRID_ROWS = CANVAS_H / GRID_CELL;
+
+function currentSolids() { return [SINK, EXPO, THREE_COMP, SHELF, ...tables.filter(t => !t.locked).map(tableSolidRect)]; }
+
+function isCellBlocked(col, row, solids) {
+  const pad = PLAYER_SIZE / 2 + 2;
+  const cx = col * GRID_CELL + GRID_CELL / 2, cy = row * GRID_CELL + GRID_CELL / 2;
+  const rect = { x: cx - pad, y: cy - pad, w: pad * 2, h: pad * 2 };
+  return solids.some(s => rectsOverlap(rect, s));
+}
+
+function hasLineOfSight(ax, ay, bx, by, solids) {
+  const pad = PLAYER_SIZE / 2;
+  const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 6));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
+    const rect = { x: x - pad, y: y - pad, w: pad * 2, h: pad * 2 };
+    if (solids.some(s => rectsOverlap(rect, s))) return false;
+  }
+  return true;
+}
+
+function findPath(startX, startY, targetX, targetY) {
+  const solids = currentSolids();
+  const toCell = (x, y) => ({ col: clamp(Math.floor(x / GRID_CELL), 0, GRID_COLS - 1), row: clamp(Math.floor(y / GRID_CELL), 0, GRID_ROWS - 1) });
+  const start = toCell(startX, startY);
+  let goal = toCell(targetX, targetY);
+
+  const nudgeToOpenCell = (cell) => {
+    if (!isCellBlocked(cell.col, cell.row, solids)) return cell;
+    for (let r = 1; r <= 4; r++) {
+      for (let dc = -r; dc <= r; dc++) {
+        for (let dr = -r; dr <= r; dr++) {
+          const c = cell.col + dc, rr = cell.row + dr;
+          if (c < 0 || c >= GRID_COLS || rr < 0 || rr >= GRID_ROWS) continue;
+          if (!isCellBlocked(c, rr, solids)) return { col: c, row: rr };
+        }
+      }
+    }
+    return cell;
+  };
+  goal = nudgeToOpenCell(goal);
+  const startOpen = nudgeToOpenCell(start);
+
+  const key = (c, r) => r * GRID_COLS + c;
+  const visited = new Uint8Array(GRID_COLS * GRID_ROWS);
+  const prev = new Int32Array(GRID_COLS * GRID_ROWS).fill(-1);
+  const queue = [startOpen];
+  visited[key(startOpen.col, startOpen.row)] = 1;
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  let qi = 0;
+  let foundGoal = (startOpen.col === goal.col && startOpen.row === goal.row);
+  while (qi < queue.length && !foundGoal) {
+    const cur = queue[qi++];
+    for (const [dc, dr] of dirs) {
+      const nc = cur.col + dc, nr = cur.row + dr;
+      if (nc < 0 || nc >= GRID_COLS || nr < 0 || nr >= GRID_ROWS) continue;
+      if (visited[key(nc, nr)]) continue;
+      if (isCellBlocked(nc, nr, solids)) continue;
+      if (dc !== 0 && dr !== 0 && isCellBlocked(cur.col + dc, cur.row, solids) && isCellBlocked(cur.col, cur.row + dr, solids)) continue;
+      visited[key(nc, nr)] = 1;
+      prev[key(nc, nr)] = key(cur.col, cur.row);
+      queue.push({ col: nc, row: nr });
+      if (nc === goal.col && nr === goal.row) { foundGoal = true; break; }
+    }
+  }
+  if (!foundGoal) return [{ x: targetX, y: targetY }];
+
+  const cells = [];
+  let k = key(goal.col, goal.row);
+  while (k !== -1) {
+    const col = k % GRID_COLS, row = Math.floor(k / GRID_COLS);
+    cells.push({ x: col * GRID_CELL + GRID_CELL / 2, y: row * GRID_CELL + GRID_CELL / 2 });
+    k = prev[k];
+  }
+  cells.reverse();
+  cells.push({ x: targetX, y: targetY });
+
+  const simplified = [cells[0]];
+  let i = 0;
+  while (i < cells.length - 1) {
+    let j = cells.length - 1;
+    while (j > i + 1 && !hasLineOfSight(cells[i].x, cells[i].y, cells[j].x, cells[j].y, solids)) j--;
+    simplified.push(cells[j]);
+    i = j;
+  }
+  return simplified.slice(1);
+}
+
+function setMovePath(targetX, targetY, interactAfter) {
+  const path = findPath(player.x + PLAYER_SIZE / 2, player.y + PLAYER_SIZE / 2, targetX, targetY);
+  if (!path.length) { player.moveTarget = { x: targetX, y: targetY, interactAfter }; player.moveQueue = []; return; }
+  player.moveQueue = path.map((wp, i) => ({ x: wp.x, y: wp.y, interactAfter: i === path.length - 1 ? interactAfter : null }));
+  player.moveTarget = player.moveQueue.shift();
+}
+
+function objectAt(pt) {
+  // Sink/expo route through the open corridor just below them rather than their
+  // exact center — they sit in a tight row with the 3-comp sink and the
+  // sanitizer/gloves shelf, and a straight line into the dead center can wedge
+  // the player against a neighboring solid with no way to slide around it.
+  if (pointInRect(pt, SINK)) return { cx: SINK.x + SINK.w / 2, cy: SINK.y + SINK.h + 10, interact: { type: 'sink' } };
+  if (pointInRect(pt, EXPO)) return { cx: EXPO.x + EXPO.w / 2, cy: EXPO.y + EXPO.h + 10, interact: { type: 'expo' } };
+  for (const t of tables) {
+    if (t.locked) continue;
+    if (pointInRect(pt, t)) return { cx: t.x + t.w / 2, cy: t.y + t.h / 2, interact: { type: 'table', tableId: t.id } };
+  }
+  return null;
+}
+
 function tryInteract() {
   if (!state.running || state.paused) return;
+  if (state.pendingPassEvent && !state.pendingPassEvent.resolved) {
+    const near = nearestInteractable();
+    if (near && near.type === 'expo') { resolvePassEvent(true); return; }
+  }
   const target = nearestInteractable();
   if (!target) return;
   if (target.type === 'sink') onSinkInteract();
@@ -360,9 +656,36 @@ function nearestInteractable() {
   if (rectsOverlap(pr, expand(SINK, INTERACT_MARGIN))) return { type: 'sink' };
   if (rectsOverlap(pr, expand(EXPO, INTERACT_MARGIN))) return { type: 'expo' };
   for (const t of tables) {
+    if (t.locked) continue;
     if (rectsOverlap(pr, expand(t, INTERACT_MARGIN))) return { type: 'table', table: t };
   }
   return null;
+}
+
+function sameInteractTarget(near, wanted) {
+  if (!near || !wanted) return false;
+  if (near.type !== wanted.type) return false;
+  if (wanted.type === 'table') return near.table && near.table.id === wanted.tableId;
+  return true;
+}
+
+function updateTapMovement() {
+  if (!player.moveTarget) return;
+  const mt = player.moveTarget;
+  if (mt.interactAfter) {
+    const near = nearestInteractable();
+    if (sameInteractTarget(near, mt.interactAfter)) {
+      player.moveTarget = null;
+      player.moveQueue = [];
+      tryInteract();
+      return;
+    }
+  }
+  const cx = player.x + PLAYER_SIZE / 2, cy = player.y + PLAYER_SIZE / 2;
+  const dist = Math.hypot(mt.x - cx, mt.y - cy);
+  if (dist < MOVE_ARRIVE_DIST) {
+    player.moveTarget = (player.moveQueue && player.moveQueue.length) ? player.moveQueue.shift() : null;
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -370,18 +693,19 @@ function nearestInteractable() {
 /* ---------------------------------------------------------------------- */
 
 function onSinkInteract() {
-  logEvent("You wash your hands. 🧼");
+  state.handsNeedWashing = false;
+  if (!state.beat6Done && state.storyClockMin >= parseStoryTime('FRI 7:45 PM')) { runBeat6(false); return; }
+  if (state.beat3m4Pending && !state.beat3m4Done) { runBeat3Moment4(); return; }
+  logEvent('You wash your hands. 🧼');
 }
 
 function onExpoInteract() {
   if (player.carrying) { logEvent("Hands are full — deliver what you're carrying first."); return; }
   if (ticketQueue.length === 0) { logEvent("Nothing's ready to grab yet."); return; }
-  if (canTriggerScenario('handwash')) {
-    markScenarioTriggered('handwash');
-    openScenario('handwash', 'Expo Station', grabTicket);
-  } else {
-    grabTicket();
-  }
+  if (!state.beat6Done && state.storyClockMin >= parseStoryTime('FRI 7:45 PM')) { runBeat6(false); return; }
+  if (state.beat3m4Pending && !state.beat3m4Done) { runBeat3Moment4(); return; }
+  if (!state.beat3m3Done && state.storyClockMin >= parseStoryTime('FRI 5:50 PM')) { runBeat3Moment3(); return; }
+  grabTicket();
 }
 
 function grabTicket() {
@@ -392,6 +716,7 @@ function grabTicket() {
 }
 
 function onTableInteract(table) {
+  if (table.locked) return;
   if (table.state === 'seated') {
     openOrderFlow(table);
   } else if (table.state === 'waiting') {
@@ -405,12 +730,10 @@ function onTableInteract(table) {
 }
 
 function openOrderFlow(table) {
-  if (canTriggerScenario('allergy')) {
-    markScenarioTriggered('allergy');
-    openScenario('allergy', table.name, () => finalizeOrder(table, table.pendingOrder));
-  } else {
-    finalizeOrder(table, table.pendingOrder);
-  }
+  if (table === table12 && !state.beat4Done) { runBeat4(table); return; }
+  if (!state.beat3m1Done && state.storyClockMin >= parseStoryTime('FRI 5:25 PM')) { runBeat3Moment1(table); return; }
+  if (state.beat3m1Done && !state.beat3m2Done) { runBeat3Moment2(table); return; }
+  finalizeOrder(table, table.pendingOrder);
 }
 
 function finalizeOrder(table, food) {
@@ -420,18 +743,22 @@ function finalizeOrder(table, food) {
   table.orderEmoji = food.emoji;
   table.orderName = food.name;
   table.orderPlacedAt = now;
-  table.cookReadyAt = now + randBetween(COOK_MIN, COOK_MAX) * 1000;
+  table.cookReadyAt = now + randBetween(COOK_MIN, COOK_MAX) * 1000 * state.cookTimeMultiplier;
   table.ticketCreated = false;
 }
 
-function createTicketFor(table) {
+function createTicketFor(table, opts) {
   table.ticketCreated = true;
-  ticketQueue.push({
+  const ticket = {
     tableId: table.id, tableName: table.name,
     emoji: table.orderEmoji, name: table.orderName, readyAt: Date.now()
-  });
-  logEvent(`${table.name}'s order is up at the expo!`);
-  showToast(`🔔 Order up! ${table.name} — ${table.orderName} ready at the expo.`);
+  };
+  ticketQueue.push(ticket);
+  if (!(opts && opts.silent)) {
+    logEvent(`${table.name}'s order is up at the expo!`);
+    showToast(`🔔 Order up! ${table.name} — ${table.orderName} ready at the expo.`);
+  }
+  return ticket;
 }
 
 function deliverToTable(table) {
@@ -442,106 +769,379 @@ function deliverToTable(table) {
   table.eatReadyAt = Date.now() + randBetween(EAT_MIN, EAT_MAX) * 1000;
   player.carrying = null;
   logEvent(`Delivered to ${table.name}.`);
+
+  if (table === table12 && table.table12Compromised && !state.beat4ReactionDone) {
+    runBeat4Reaction(table);
+  }
 }
 
 function settleCheck(table) {
   state.tablesServed += 1;
-  state.satisfaction = clamp(state.satisfaction + 2, 0, 100);
+  let tip;
+  if (table.tipOverride !== undefined) tip = table.tipOverride;
+  else tip = Math.max(0, randBetween(12, 18) - (table.maxNeglect || 0) * 0.4);
+  addTip(tip);
   table.state = 'empty';
   table.sinceAt = Date.now();
-  table.spawnAt = Date.now() + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000;
+  table.spawnAt = Date.now() + randBetween(...spawnDelayRange()) * 1000;
+  table.maxNeglect = 0;
+  table.tipOverride = undefined;
   logEvent(`${table.name} settled up. Table turned.`);
+
+  if (!state.handsNeedWashing) {
+    state.handsNeedWashing = true;
+    showToast('🧼 Wash your hands before handling food again.');
+  }
+
+  if (!state.beat6Done && state.storyClockMin >= parseStoryTime('FRI 7:45 PM')) { runBeat6(false); return; }
+  if (!state.beat3m4Done && !state.beat3m4Pending && state.storyClockMin >= parseStoryTime('FRI 6:05 PM')) {
+    state.beat3m4Pending = true;
+  }
+}
+
+function spawnDelayRange() {
+  const span = parseStoryTime('FRI 7:45 PM') - FLOOR_OPEN_MIN;
+  const t = clamp((state.storyClockMin - FLOOR_OPEN_MIN) / span, 0, 1);
+  return [SPAWN_MIN - t * (SPAWN_MIN - 2), SPAWN_MAX - t * (SPAWN_MAX - 4)];
 }
 
 /* ---------------------------------------------------------------------- */
-/* Scenario modal                                                         */
+/* Beat 3 — The Burger Table (about 5:30–6:08 PM)                         */
 /* ---------------------------------------------------------------------- */
 
-let scenarioTimerHandle = null;
-
-function openScenario(key, label, onResolve) {
+function runBeat3Moment1(table) {
+  state.beat3m1Done = true;
   pauseWorld();
-  renderScenarioModal(pickScenario(key), label, onResolve);
+  showPanel(BEAT3.m1_p1, () => {
+    showPanel(BEAT3.m1_p2, (pick) => {
+      logChoice('beat3', 'm1_p2', pick, { correct: pick === BEAT3.m1_p2.correctIndex });
+      if (pick === BEAT3.m1_p2.correctIndex) {
+        showPanel(BEAT3.m1_p3_correct, () => {
+          table.tipOverride = 7;
+          resumeWorld();
+          finalizeOrder(table, { emoji: '🍔', name: 'Burger' });
+        });
+      } else {
+        addMistake('beat3', BEAT3.m1_mistake.what, BEAT3.m1_mistake.rule);
+        resumeWorld();
+        finalizeOrder(table, { emoji: '🍔', name: 'Burger' });
+      }
+    });
+  });
 }
 
-function renderScenarioModal(scenario, label, onResolve) {
-  let secondsLeft = scenario.timerSeconds;
-  const root = document.getElementById('overlay-root');
-  root.innerHTML = `
-    <div class="modal-overlay">
-      <div class="card modal-card">
-        <span class="tag">${label} &middot; ${scenario.tag}</span>
-        <h2>${scenario.tag}</h2>
-        <p>${scenario.situation}</p>
-        <div class="timer-wrap"><div class="timer-bar" id="sc-timer-bar"></div></div>
-        <div class="timer-label"><span id="sc-timer-text">${secondsLeft}s</span> to decide</div>
-        <div id="sc-choices">
-          ${scenario.choices.map((c, i) => `<button class="btn" data-i="${i}">${c.text}</button>`).join('')}
+function runBeat3Moment2(table) {
+  state.beat3m2Done = true;
+  pauseWorld();
+  showPanel(BEAT3.m2_p1, () => {
+    showPanel(BEAT3.m2_p2, (pick) => {
+      logChoice('beat3', 'm2_p2', pick, { correct: pick === BEAT3.m2_p2.correctIndex });
+      if (pick === BEAT3.m2_p2.correctIndex) {
+        resumeWorld();
+        finalizeOrder(table, table.pendingOrder);
+      } else {
+        const text = pick === 0 ? BEAT3.m2_outcomeA : BEAT3.m2_outcomeC;
+        const oc = pick === 0 ? BEAT3.m2_overcautiousA : BEAT3.m2_overcautiousC;
+        addOvercautious('beat3', oc.what, oc.rule);
+        showPanel({ dashed: [{ label: 'OUTCOME', caption: text }] }, () => {
+          table.tipOverride = 8;
+          resumeWorld();
+          finalizeOrder(table, table.pendingOrder);
+        });
+      }
+    });
+  });
+}
+
+function runBeat3Moment3() {
+  state.beat3m3Done = true;
+  pauseWorld();
+  showPanel(BEAT3.m3_p1, () => {
+    ensureOverlayRoot();
+    const root = document.getElementById('overlay-root');
+    let tapped = null;
+    root.innerHTML = `
+      <div class="modal-overlay">
+        <div class="card modal-card story-card">
+          <div class="story-time">FRI 5:50 PM</div>
+          <p>Temp the chicken sandwich before it goes out. Tap a spot to take a reading.</p>
+          <div class="chicken-shape">
+            <button class="temp-spot" data-spot="A" type="button">A</button>
+            <button class="temp-spot" data-spot="B" type="button">B</button>
+          </div>
+          <div class="probe-readout" id="probe-readout">&mdash; &deg;F</div>
+          <button class="btn btn-primary" id="therm-continue" disabled type="button">Continue</button>
         </div>
-        <div id="sc-feedback-slot"></div>
-      </div>
-    </div>
-  `;
-
-  const bar = document.getElementById('sc-timer-bar');
-  const timerText = document.getElementById('sc-timer-text');
-  let answered = false;
-  const buttons = Array.from(document.querySelectorAll('#sc-choices .btn'));
-
-  buttons.forEach(btn => {
-    btn.onclick = () => {
-      if (answered) return;
-      answered = true;
-      clearInterval(scenarioTimerHandle);
-      resolveScenarioChoice(scenario, scenario.choices[Number(btn.dataset.i)], buttons, onResolve);
+      </div>`;
+    root.querySelectorAll('.temp-spot').forEach(btn => {
+      btn.onclick = () => {
+        tapped = btn.dataset.spot;
+        document.getElementById('probe-readout').textContent = tapped === 'A' ? '168°F' : '158°F';
+        document.getElementById('therm-continue').disabled = false;
+      };
+    });
+    document.getElementById('therm-continue').onclick = () => {
+      clearOverlay();
+      showPanel(BEAT3.m3_p2, (pick) => {
+        const sentBack = pick === 0;
+        const correct = tapped === 'B' && sentBack;
+        logChoice('beat3', 'm3_p2', pick, { correct, tapped });
+        logMiniGame('beat3', 'thermometer', { tapped, sentBack });
+        const ticket = ticketQueue[0] || null;
+        if (ticket) { ticket.emoji = '🥪'; ticket.name = 'Chicken Sandwich'; }
+        const tableForTicket = ticket ? tables.find(t => t.id === ticket.tableId) : null;
+        if (correct) {
+          showPanel({ speech: BEAT3.m3_correct }, () => {
+            if (ticket) {
+              ticketQueue.shift();
+              if (tableForTicket) {
+                tableForTicket.ticketCreated = false;
+                tableForTicket.cookReadyAt = Date.now() + randBetween(4, 7) * 1000;
+              }
+            }
+            resumeWorld();
+          });
+        } else {
+          const m = tapped === 'A' ? BEAT3.m3_mistakeThin : BEAT3.m3_mistakeUnder;
+          addMistake('beat3', m.what, m.rule);
+          addHiddenReveal('An illness complaint was linked to it.');
+          resumeWorld();
+          grabTicket();
+        }
+      });
     };
   });
-
-  scenarioTimerHandle = setInterval(() => {
-    secondsLeft -= 1;
-    const pct = clamp((secondsLeft / scenario.timerSeconds) * 100, 0, 100);
-    bar.style.width = `${pct}%`;
-    bar.style.background = pct > 50 ? 'var(--warn)' : pct > 20 ? '#e08a3c' : 'var(--bad)';
-    timerText.textContent = `${Math.max(0, secondsLeft)}s`;
-    if (secondsLeft <= 0 && !answered) {
-      answered = true;
-      clearInterval(scenarioTimerHandle);
-      const hesitation = {
-        text: "(no decision made)",
-        correct: false,
-        feedback: "Freezing under pressure is still a choice — the moment passed and the risk went out the door with the food.",
-        effects: { satisfaction: -5, errors: 1, safety: 1 }
-      };
-      resolveScenarioChoice(scenario, hesitation, buttons, onResolve);
-    }
-  }, 1000);
 }
 
-function resolveScenarioChoice(scenario, choice, buttons, onResolve) {
-  buttons.forEach(b => {
-    b.disabled = true;
-    const i = Number(b.dataset.i);
-    if (scenario.choices[i] === choice) b.classList.add(choice.correct ? 'correct' : 'incorrect');
-    else if (scenario.choices[i].correct) b.classList.add('correct');
+function runBeat3Moment4() {
+  state.beat3m4Done = true;
+  state.beat3m4Pending = false;
+  pauseWorld();
+  showPanel(BEAT3.m4_p1, () => {
+    showPanel(BEAT3.m4_p2, (pick) => {
+      logChoice('beat3', 'm4_p2', pick, { correct: pick === BEAT3.m4_p2.correctIndex });
+      if (pick === BEAT3.m4_p2.correctIndex) {
+        showPanel({ dashed: [{ label: 'OUTCOME', caption: BEAT3.m4_correct }] }, () => {
+          state.storyClockMin += 2;
+          resumeWorld();
+        });
+      } else {
+        const m = pick === 0 ? BEAT3.m4_mistakeA : pick === 1 ? BEAT3.m4_mistakeB : BEAT3.m4_mistakeD;
+        addMistake('beat3', m.what, m.rule);
+        resumeWorld();
+      }
+    });
   });
+}
 
-  state.satisfaction = clamp(state.satisfaction + (choice.effects.satisfaction || 0), 0, 100);
-  state.errors += choice.effects.errors || 0;
-  state.safety += choice.effects.safety || 0;
+/* ---------------------------------------------------------------------- */
+/* Beat 4 — Table 12, The Birthday Allergy (about 6:30–7:10 PM)           */
+/* ---------------------------------------------------------------------- */
 
-  const slot = document.getElementById('sc-feedback-slot');
-  slot.innerHTML = `
-    <div class="feedback ${choice.correct ? '' : 'bad'}">
-      <span class="verdict">${choice.correct ? '✓ Correct call' : '✗ Not the safe call'}</span>
-      <p style="margin:0">${choice.feedback}</p>
-    </div>
-    <button class="btn btn-primary" id="sc-continue" style="margin-top:14px">Back to the Floor</button>
-  `;
-  document.getElementById('sc-continue').onclick = () => {
-    resumeWorld();
+function seatTable12() {
+  if (!table12 || !table12.locked) return;
+  table12.locked = false;
+  table12.state = 'seated';
+  table12.sinceAt = Date.now();
+  table12.partySeed = nextPartySeed();
+  table12.pendingOrder = { emoji: '🍔', name: 'Burger' };
+  table12.table12Compromised = false;
+  state.beat4Seated = true;
+}
+
+function runBeat4(table) {
+  state.beat4Done = true;
+  pauseWorld();
+  showPanel(BEAT4.p1, () => {
+    showPanel(BEAT4.p2, (pick) => {
+      logChoice('beat4', 'p2', pick, { correct: pick === BEAT4.p2.correctIndex });
+      if (pick !== BEAT4.p2.correctIndex) {
+        addMistake('beat4', BEAT4.mistakeNoChef.what, BEAT4.mistakeNoChef.rule);
+        table.table12Compromised = true;
+        resumeWorld();
+        finalizeOrder(table, table.pendingOrder);
+        return;
+      }
+      showPanel(BEAT4.p3, () => {
+        clearOverlay();
+        runSesameMiniGame((result) => {
+          logMiniGame('beat4', 'sesame', result);
+          if (result.missed.length) {
+            const m = BEAT4.mistakeSesameMissed(result.missed);
+            addMistake('beat4', m.what, m.rule);
+            table.table12Compromised = true;
+          }
+          state.storyClockMin += result.decoysChecked;
+          resumeWorld();
+          finalizeOrder(table, table.pendingOrder);
+          armPassEvent(table);
+        });
+      });
+    });
+  });
+}
+
+function runSesameMiniGame(onResult) {
+  ensureOverlayRoot();
+  const root = document.getElementById('overlay-root');
+  let secondsLeft = 20;
+  let finished = false;
+  const checked = new Array(SESAME_GRID.length).fill(false);
+
+  function draw() {
+    root.innerHTML = `
+      <div class="modal-overlay">
+        <div class="card modal-card story-card">
+          <div class="story-time">FRI 6:33 PM</div>
+          <h2 style="margin-top:0">${BEAT4.sesameHeader}</h2>
+          <div class="sesame-timer">${Math.max(0, secondsLeft)}s</div>
+          <div class="sesame-grid">
+            ${SESAME_GRID.map((item, i) => `<button class="sesame-item${checked[i] ? ' checked' : ''}" data-i="${i}" type="button">${item.label}</button>`).join('')}
+          </div>
+          <button class="btn btn-primary" id="sesame-done" type="button">Done</button>
+        </div>
+      </div>`;
+    root.querySelectorAll('.sesame-item').forEach(btn => {
+      btn.onclick = () => { const i = Number(btn.dataset.i); checked[i] = !checked[i]; draw(); };
+    });
+    document.getElementById('sesame-done').onclick = finish;
+  }
+
+  function finish() {
+    if (finished) return;
+    finished = true;
+    clearInterval(timerHandle);
     clearOverlay();
-    onResolve();
+    const missed = SESAME_GRID.filter((item, i) => item.sesame && !checked[i]).map(item => item.label);
+    const decoysChecked = SESAME_GRID.filter((item, i) => !item.sesame && checked[i]).length;
+    onResult({ missed, decoysChecked });
+  }
+
+  const timerHandle = setInterval(() => {
+    secondsLeft -= 1;
+    if (secondsLeft <= 0) { finish(); return; }
+    draw();
+  }, 1000);
+  draw();
+}
+
+function armPassEvent(table) {
+  if (state.beat4PassDone) return;
+  state.pendingPassEvent = { tableId: table.id, deadline: Date.now() + 5000, resolved: false };
+}
+
+function resolvePassEvent(caught) {
+  const evt = state.pendingPassEvent;
+  if (!evt || evt.resolved) return;
+  evt.resolved = true;
+  state.beat4PassDone = true;
+  const table = tables.find(t => t.id === evt.tableId);
+  logMiniGame('beat4', 'pass', { caught });
+  if (caught) {
+    pauseWorld();
+    showPanel(BEAT4.passCaught ? { time: 'FRI 6:45 PM', speech: BEAT4.passCaught } : { dashed: [] }, () => {
+      if (table) {
+        const idx = ticketQueue.findIndex(tk => tk.tableId === table.id);
+        if (idx !== -1) ticketQueue.splice(idx, 1);
+        table.ticketCreated = false;
+        table.cookReadyAt = Date.now() + randBetween(4, 7) * 1000;
+      }
+      resumeWorld();
+      state.pendingPassEvent = null;
+    });
+  } else {
+    if (table) {
+      addMistake('beat4', BEAT4.mistakeCrossContact.what, BEAT4.mistakeCrossContact.rule);
+      table.table12Compromised = true;
+    }
+    state.pendingPassEvent = null;
+  }
+}
+
+function runBeat4Reaction(table) {
+  state.beat4ReactionDone = true;
+  pauseWorld();
+  showPanel(BEAT4.reaction_p1, () => {
+    showPanel(BEAT4.reaction_p2, (pick) => {
+      logChoice('beat4', 'reaction_p2', pick, { correct: pick === BEAT4.reaction_p2.correctIndex });
+      const outcomeText = pick === BEAT4.reaction_p2.correctIndex ? BEAT4.reaction_correct : BEAT4.reaction_wrong;
+      if (pick !== BEAT4.reaction_p2.correctIndex) {
+        state.safety -= 25;
+        addMistake('beat4', BEAT4.mistakeDelayed911.what, BEAT4.mistakeDelayed911.rule);
+      }
+      table.tipOverride = 0;
+      showPanel({ time: 'FRI 7:10 PM', dashed: [{ label: 'OUTCOME', caption: outcomeText }] }, () => {
+        resumeWorld();
+      });
+    });
+  });
+}
+
+/* ---------------------------------------------------------------------- */
+/* Beat 5 — PLACEHOLDER. Not storyboarded yet — do not invent content.    */
+/* Would sit between Beat 4 (ends ~7:10 PM) and Beat 6 (starts ~7:45 PM).  */
+/* When storyboarded: add its dialogue/choices to story.js as BEAT5, add  */
+/* a runBeat5(...) driver here following the same shape as runBeat6, and  */
+/* hook it into whichever interaction its storyboard specifies, gated on  */
+/* a `FRI h:mm PM` story-clock window like the other beats.               */
+/* ---------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------- */
+/* Beat 6 — Climax: No Hot Water + The Inspector (7:45–8:10 PM)           */
+/* ---------------------------------------------------------------------- */
+
+function runBeat6(forced) {
+  if (state.beat6Done) return;
+  state.beat6Done = true;
+  pauseWorld();
+  const start = () => {
+    showPanel(BEAT6.p1, () => {
+      showPanel(BEAT6.p2, () => {
+        showPanel(BEAT6.p3, (pick) => {
+          logChoice('beat6', 'p3', pick, { correct: pick === BEAT6.p3.correctIndex });
+          if (pick === BEAT6.p3.correctIndex) {
+            showPanel(BEAT6.p4_manager, () => {
+              state.tipsFrozen = true;
+              state.servicePaused = true;
+              tables.forEach(t => {
+                if (!t.locked && t.state !== 'empty' && t.state !== 'locked') {
+                  t.state = 'empty'; t.sinceAt = Date.now(); t.spawnAt = Infinity;
+                }
+              });
+              ticketQueue = [];
+              showPanel(BEAT6.p5_inspectorGood, () => {
+                state.restaurantClosed = false;
+                state.storyClockMin = REPORT_MIN;
+                showReport();
+              });
+            });
+          } else {
+            const rule = BEAT6.mistakeHotWater.rule + ' ' + (BEAT6.pickLabel[pick] || '');
+            addMistake('beat6', BEAT6.mistakeHotWater.what, rule);
+            state.beat6WrongPathPending = true;
+            resumeWorld();
+          }
+        });
+      });
+    });
   };
+  if (forced) {
+    showPanel({ dashed: [{ label: 'SINK', caption: 'You head to the sink after bussing a table.' }] }, start);
+  } else {
+    start();
+  }
+}
+
+function finishBeat6WrongPath() {
+  state.beat6WrongPathPending = false;
+  pauseWorld();
+  showPanel(BEAT6.p6_inspectorBad, () => {
+    showPanel(BEAT6.p7_closed, () => {
+      state.restaurantClosed = true;
+      state.storyClockMin = REPORT_MIN;
+      showReport();
+    });
+  });
 }
 
 /* ---------------------------------------------------------------------- */
@@ -554,13 +1154,21 @@ function movePlayer(dt) {
   if (keysDown.has('s') || keysDown.has('arrowdown')) dy += 1;
   if (keysDown.has('a') || keysDown.has('arrowleft')) dx -= 1;
   if (keysDown.has('d') || keysDown.has('arrowright')) dx += 1;
-  if (dx || dy) {
+  const keyboardActive = dx !== 0 || dy !== 0;
+
+  if (!keyboardActive && player.moveTarget) {
+    const cx = player.x + PLAYER_SIZE / 2, cy = player.y + PLAYER_SIZE / 2;
+    const tx = player.moveTarget.x - cx, ty = player.moveTarget.y - cy;
+    const dist = Math.hypot(tx, ty);
+    if (dist >= MOVE_ARRIVE_DIST) { dx = tx / dist; dy = ty / dist; }
+  } else if (keyboardActive) {
     const len = Math.hypot(dx, dy);
     dx /= len; dy /= len;
   }
-  const solids = [SINK, EXPO, ...tables];
+
+  const solids = [SINK, EXPO, THREE_COMP, SHELF, ...tables.filter(t => !t.locked).map(tableSolidRect)];
   const isMoving = dx !== 0 || dy !== 0;
-  const sprinting = isMoving && keysDown.has('shift') && !player.exhausted && player.stamina > 0;
+  const sprinting = keyboardActive && isMoving && keysDown.has('shift') && !player.exhausted && player.stamina > 0;
   const speed = sprinting ? SPEED * SPRINT_MULTIPLIER : SPEED;
 
   if (sprinting) {
@@ -581,71 +1189,79 @@ function movePlayer(dt) {
   player.y = clamp(player.y, 0, CANVAS_H - PLAYER_SIZE);
 }
 
-function applyNeglect(elapsed, dt, onExpire) {
-  if (elapsed > GRACE) state.satisfaction = clamp(state.satisfaction - DECAY_PER_SEC * dt, 0, 100);
+function applyNeglect(table, elapsed, onExpire) {
+  if (elapsed > GRACE) table.maxNeglect = Math.max(table.maxNeglect || 0, elapsed - GRACE);
   if (elapsed > MAX_WAIT) onExpire();
 }
 
 function updateWorld(dt) {
   const now = Date.now();
 
+  if (!state.servicePaused) {
+    state.storyClockMin += STORY_MINUTES_PER_REAL_SECOND * dt;
+  }
+
+  if (!state.beat4Seated && state.storyClockMin >= parseStoryTime('FRI 6:25 PM')) seatTable12();
+
   for (const table of tables) {
-    if (state.paused) break;
+    if (table.locked) continue;
     const elapsed = (now - table.sinceAt) / 1000;
     if (table.state === 'empty') {
-      if (now >= table.spawnAt) {
+      if (!state.servicePaused && now >= table.spawnAt) {
         table.state = 'seated'; table.sinceAt = now; table.partySeed = nextPartySeed();
         table.pendingOrder = randomFood();
       }
     } else if (table.state === 'seated') {
-      applyNeglect(elapsed, dt, () => {
-        state.satisfaction = clamp(state.satisfaction - 10, 0, 100);
-        state.errors += 1;
+      applyNeglect(table, elapsed, () => {
+        addTip(-2);
         logEvent(`${table.name} walked out — nobody took their order in time.`);
-        table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000;
+        table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(...spawnDelayRange()) * 1000;
       });
     } else if (table.state === 'waiting') {
       if (!table.ticketCreated && now >= table.cookReadyAt) {
-        if (canTriggerScenario('temperature')) {
-          markScenarioTriggered('temperature');
-          openScenario('temperature', table.name, () => createTicketFor(table));
-        } else {
-          createTicketFor(table);
-        }
+        createTicketFor(table);
       }
     } else if (table.state === 'eating') {
       if (now >= table.eatReadyAt) { table.state = 'check'; table.sinceAt = now; }
     } else if (table.state === 'check') {
-      applyNeglect(elapsed, dt, () => {
-        state.satisfaction = clamp(state.satisfaction - 4, 0, 100);
+      applyNeglect(table, elapsed, () => {
+        addTip(-2);
         logEvent(`${table.name} left annoyed — nobody came back with the check.`);
-        table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000;
+        table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(...spawnDelayRange()) * 1000;
       });
     }
   }
 
-  if (state.paused) return;
-
   ticketQueue = ticketQueue.filter(ticket => {
     const elapsed = (now - ticket.readyAt) / 1000;
-    if (elapsed > GRACE) state.satisfaction = clamp(state.satisfaction - DECAY_PER_SEC * dt, 0, 100);
     if (elapsed > MAX_WAIT) {
-      state.satisfaction = clamp(state.satisfaction - 6, 0, 100);
-      state.errors += 1;
+      addTip(-2);
       logEvent(`${ticket.tableName}'s food went cold on the pass and had to be tossed.`);
       const table = tables.find(t => t.id === ticket.tableId);
-      if (table) { table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(SPAWN_MIN, SPAWN_MAX) * 1000; }
+      if (table) { table.state = 'empty'; table.sinceAt = now; table.spawnAt = now + randBetween(...spawnDelayRange()) * 1000; }
       return false;
     }
     return true;
   });
 
-  if (now >= state.shiftEndTime) endShift();
+  if (state.pendingPassEvent && !state.pendingPassEvent.resolved && now >= state.pendingPassEvent.deadline) {
+    resolvePassEvent(false);
+  }
+
+  if (state.beat6WrongPathPending && state.storyClockMin >= parseStoryTime('FRI 8:00 PM')) {
+    finishBeat6WrongPath();
+    return;
+  }
+  if (!state.beat6Done && state.storyClockMin >= parseStoryTime('FRI 7:50 PM')) {
+    runBeat6(true);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
 /* Rendering                                                              */
 /* ---------------------------------------------------------------------- */
+
+const CANVAS_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 
 function drawRoundedRect(c, x, y, w, h, r, fill, stroke) {
   c.beginPath();
@@ -662,85 +1278,29 @@ function drawRoundedRect(c, x, y, w, h, r, fill, stroke) {
 function drawFloor(c) {
   c.fillStyle = '#2a1f18';
   c.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  for (let y = 140; y < CANVAS_H; y += 34) {
-    c.fillStyle = (Math.floor((y - 140) / 34) % 2 === 0) ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.05)';
+  for (let y = 120; y < CANVAS_H; y += 34) {
+    c.fillStyle = (Math.floor((y - 120) / 34) % 2 === 0) ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.05)';
     c.fillRect(0, y, CANVAS_W, 34);
   }
   c.strokeStyle = 'rgba(0,0,0,0.15)';
-  for (let y = 140; y < CANVAS_H; y += 34) { c.beginPath(); c.moveTo(0, y); c.lineTo(CANVAS_W, y); c.stroke(); }
+  for (let y = 120; y < CANVAS_H; y += 34) { c.beginPath(); c.moveTo(0, y); c.lineTo(CANVAS_W, y); c.stroke(); }
 }
 
-function drawNightWindow(c, now) {
-  const wx = 150, wy = 4, ww = 480, wh = 32;
-  drawRoundedRect(c, wx - 5, wy - 5, ww + 10, wh + 10, 6, '#1b140f', '#5a4536');
-  const sky = c.createLinearGradient(wx, wy, wx, wy + wh);
-  sky.addColorStop(0, '#0d1a2e');
-  sky.addColorStop(1, '#223457');
-  c.fillStyle = sky;
-  c.fillRect(wx, wy, ww, wh);
+function drawPausedSign(c) {
+  if (!state.servicePaused) return;
+  drawRoundedRect(c, CANVAS_W / 2 - 110, 2, 220, 26, 6, 'rgba(27,20,16,0.9)', '#d9534f');
+  c.font = `bold 12px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+  c.fillText('Food service paused', CANVAS_W / 2, 19);
+}
 
-  STARS.forEach(s => {
-    const alpha = 0.35 + 0.55 * Math.abs(Math.sin(now / 900 + s.twinkleOffset));
-    c.globalAlpha = alpha;
-    c.fillStyle = '#ffffff';
-    c.beginPath(); c.arc(wx + s.x * ww, wy + s.y * wh, s.r, 0, Math.PI * 2); c.fill();
+function drawSinkRow(c) {
+  [[SINK, 'Handwash Sink', '🚰'], [THREE_COMP, '3-Comp Sink', '🧽'], [SHELF, 'Sanitizer + Gloves', '🧴']].forEach(([rect, label, icon]) => {
+    drawRoundedRect(c, rect.x, rect.y, rect.w, rect.h, 8, '#4a372a', '#2a1f18');
+    c.font = `20px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+    c.fillText(icon, rect.x + rect.w / 2, rect.y + rect.h / 2 + 7);
+    c.font = `9px ${CANVAS_FONT}`; c.fillStyle = '#c9b8a8';
+    c.fillText(label, rect.x + rect.w / 2, rect.y + rect.h + 12);
   });
-  c.globalAlpha = 1;
-
-  c.beginPath(); c.fillStyle = '#f3e9df'; c.arc(wx + ww - 46, wy + wh / 2, 9, 0, Math.PI * 2); c.fill();
-
-  c.strokeStyle = '#1b140f'; c.lineWidth = 3;
-  for (let i = 1; i < 4; i++) {
-    const mx = wx + (ww * i) / 4;
-    c.beginPath(); c.moveTo(mx, wy); c.lineTo(mx, wy + wh); c.stroke();
-  }
-  c.font = '11px sans-serif'; c.textAlign = 'center'; c.fillStyle = '#c9b8a8';
-  c.fillText('Maple & Main', wx + ww / 2, wy + wh + 16);
-}
-
-function drawStringLights(c, now) {
-  const y0 = 118, startX = 60, endX = 740, sagCount = 4, bulbsPerSag = 4;
-  const segW = (endX - startX) / sagCount;
-  c.strokeStyle = 'rgba(0,0,0,0.35)'; c.lineWidth = 2;
-  for (let i = 0; i < sagCount; i++) {
-    const x1 = startX + i * segW, x2 = x1 + segW, midX = (x1 + x2) / 2, midY = y0 + 16;
-    c.beginPath(); c.moveTo(x1, y0); c.quadraticCurveTo(midX, midY, x2, y0); c.stroke();
-    for (let b = 0; b < bulbsPerSag; b++) {
-      const t = (b + 1) / (bulbsPerSag + 1);
-      const bx = (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * midX + t * t * x2;
-      const by = (1 - t) * (1 - t) * y0 + 2 * (1 - t) * t * midY + t * t * y0;
-      const glow = 0.5 + 0.5 * Math.sin(now / 500 + i * 2 + b);
-      const grad = c.createRadialGradient(bx, by, 0, bx, by, 9);
-      grad.addColorStop(0, `rgba(255,200,120,${0.75 * glow + 0.2})`);
-      grad.addColorStop(1, 'rgba(255,200,120,0)');
-      c.fillStyle = grad;
-      c.beginPath(); c.arc(bx, by, 9, 0, Math.PI * 2); c.fill();
-      c.fillStyle = '#ffdca0';
-      c.beginPath(); c.arc(bx, by, 2.2, 0, Math.PI * 2); c.fill();
-    }
-  }
-}
-
-function drawPlant(c, x, y) {
-  drawRoundedRect(c, x, y + 26, 22, 16, 4, '#5a4536', null);
-  c.fillStyle = '#3f6b4a';
-  [[0, -4], [8, -10], [-8, -10], [0, -16]].forEach(([dx, dy]) => {
-    c.beginPath(); c.arc(x + 11 + dx, y + 20 + dy, 9, 0, Math.PI * 2); c.fill();
-  });
-}
-
-function drawSinkStation(c) {
-  drawRoundedRect(c, SINK.x, SINK.y, SINK.w, SINK.h, 8, '#4a372a', '#2a1f18');
-  c.fillStyle = '#1b140f';
-  c.beginPath(); c.ellipse(SINK.x + SINK.w / 2, SINK.y + SINK.h / 2 + 8, SINK.w / 2 - 12, 9, 0, 0, Math.PI * 2); c.fill();
-  c.strokeStyle = '#c9b8a8'; c.lineWidth = 3;
-  c.beginPath(); c.moveTo(SINK.x + SINK.w / 2, SINK.y + 6); c.lineTo(SINK.x + SINK.w / 2, SINK.y + 18); c.stroke();
-  c.beginPath(); c.arc(SINK.x + SINK.w / 2, SINK.y + 6, 3, 0, Math.PI * 2); c.fillStyle = '#c9b8a8'; c.fill();
-  const mirror = c.createLinearGradient(SINK.x, SINK.y - 14, SINK.x, SINK.y);
-  mirror.addColorStop(0, 'rgba(180,210,255,0)'); mirror.addColorStop(1, 'rgba(180,210,255,0.14)');
-  c.fillStyle = mirror; c.fillRect(SINK.x + 6, SINK.y - 14, SINK.w - 12, 14);
-  c.font = '11px sans-serif'; c.textAlign = 'center'; c.fillStyle = '#c9b8a8';
-  c.fillText('Handwash Sink', SINK.x + SINK.w / 2, SINK.y + SINK.h + 14);
 }
 
 function drawExpoStation(c, now) {
@@ -751,13 +1311,23 @@ function drawExpoStation(c, now) {
   c.fillStyle = glow; c.fillRect(EXPO.x - 30, EXPO.y - 30, EXPO.w + 60, EXPO.h + 60);
 
   drawRoundedRect(c, EXPO.x, EXPO.y, EXPO.w, EXPO.h, 8, '#4a372a', '#e2772e');
-  c.font = '26px sans-serif'; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+  c.font = `26px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
   c.fillText('🔔', EXPO.x + EXPO.w / 2, EXPO.y + EXPO.h / 2 + 8);
-  c.font = '11px sans-serif'; c.fillStyle = '#c9b8a8';
+  c.font = `11px ${CANVAS_FONT}`; c.fillStyle = '#c9b8a8';
   c.fillText('Expo Counter', EXPO.x + EXPO.w / 2, EXPO.y + EXPO.h + 14);
   if (ticketQueue.length) {
-    c.font = '10px sans-serif'; c.fillStyle = '#f4a65a';
+    c.font = `10px ${CANVAS_FONT}`; c.fillStyle = '#f4a65a';
     c.fillText(`${ticketQueue.length} ready: ${ticketQueue.map(t => t.tableName.replace('Table ', 'T')).join(', ')}`, EXPO.x + EXPO.w / 2, EXPO.y - 10);
+  }
+
+  if (state.pendingPassEvent && !state.pendingPassEvent.resolved) {
+    const r = cookPassRect();
+    const flip = Math.sin(now / 150) > 0;
+    drawRoundedRect(c, r.x, r.y, r.w, r.h, 6, 'rgba(226,119,46,0.9)', '#1b140f');
+    c.font = `18px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#1b140f';
+    c.fillText('👨‍🍳', r.x + r.w / 2 - 20, r.y + r.h / 2 + 6);
+    c.font = `14px ${CANVAS_FONT}`;
+    c.fillText(flip ? '🥯' : '🍞', r.x + r.w / 2 + 20, r.y + r.h / 2 + 5);
   }
 }
 
@@ -791,10 +1361,12 @@ function drawTable(c, table, now) {
     drawCustomers(c, table, chairSpots, cx, cy, now);
   }
 
-  drawStatusBubble(c, table, cx, table.y - 16, now);
+  // Offset up and a little to the right of the table, clear of the
+  // customers' heads (which sit centered over the table at cx).
+  drawStatusBubble(c, table, cx + 22, table.y - 20, now);
 
-  c.font = 'bold 11px sans-serif'; c.fillStyle = '#f4a65a'; c.textAlign = 'center';
-  c.fillText(table.name, cx, table.y - (table.state === 'empty' ? 8 : 32));
+  c.font = `bold 11px ${CANVAS_FONT}`; c.fillStyle = '#f4a65a'; c.textAlign = 'center';
+  c.fillText(table.name, cx, table.y - 8);
 }
 
 function drawCustomers(c, table, chairSpots, cx, cy, now) {
@@ -817,13 +1389,13 @@ function drawStatusBubble(c, table, bx, by, now) {
     default: return;
   }
   const bounce = Math.sin(now / 300) * 1.5;
-  c.font = '16px sans-serif'; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+  c.font = `16px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
   c.fillText(icon, bx, by + bounce);
 }
 
 function drawPlayer(c, now) {
   const px = player.x, py = player.y;
-  const moving = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].some(k => keysDown.has(k));
+  const moving = (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].some(k => keysDown.has(k))) || !!player.moveTarget;
   const bob = moving ? Math.sin(now / 90) * 2 : 0;
 
   c.beginPath(); c.fillStyle = 'rgba(0,0,0,0.35)';
@@ -834,9 +1406,9 @@ function drawPlayer(c, now) {
   c.beginPath(); c.fillStyle = '#e8b98c'; c.arc(px + PLAYER_SIZE / 2, py + bob + 2, 8, 0, Math.PI * 2); c.fill();
 
   if (player.carrying) {
-    c.font = '18px sans-serif'; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+    c.font = `18px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
     c.fillText(player.carrying.emoji, px + PLAYER_SIZE / 2, py + bob - 10);
-    c.font = '10px sans-serif'; c.fillStyle = '#f4a65a';
+    c.font = `10px ${CANVAS_FONT}`; c.fillStyle = '#f4a65a';
     c.fillText(player.carrying.tableName.replace('Table ', 'T'), px + PLAYER_SIZE / 2, py + bob - 24);
   }
 
@@ -848,6 +1420,14 @@ function drawPlayer(c, now) {
     drawRoundedRect(c, barX, barY, barW, barH, 2, 'rgba(0,0,0,0.5)', null);
     const fillColor = player.exhausted ? '#d9534f' : (pct > 0.5 ? '#4caf79' : pct > 0.25 ? '#e0b03c' : '#d9534f');
     drawRoundedRect(c, barX, barY, barW * pct, barH, 2, fillColor, null);
+  }
+
+  if (state.handsNeedWashing) {
+    const pulse = 0.6 + 0.4 * Math.sin(now / 250);
+    c.globalAlpha = pulse;
+    c.font = `16px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
+    c.fillText('🧼', px - 10, py + bob - 4);
+    c.globalAlpha = 1;
   }
 }
 
@@ -863,20 +1443,17 @@ function render2DGame(now) {
   ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
 
   drawFloor(ctx);
-  drawNightWindow(ctx, now);
-  drawStringLights(ctx, now);
-  drawPlant(ctx, 6, CANVAS_H - 70);
-  drawPlant(ctx, CANVAS_W - 32, CANVAS_H - 70);
-  drawSinkStation(ctx);
+  drawSinkRow(ctx);
   drawExpoStation(ctx, now);
-  tables.forEach(table => drawTable(ctx, table, now));
+  drawPausedSign(ctx);
+  tables.filter(t => !t.locked).forEach(table => drawTable(ctx, table, now));
   drawPlayer(ctx, now);
 
   const target = nearestInteractable();
   if (target && !state.paused) {
     const prompt = getPromptText(target);
     if (prompt) {
-      ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.font = `bold 12px ${CANVAS_FONT}`; ctx.textAlign = 'center';
       const tw = ctx.measureText(prompt).width + 16;
       const px2 = player.x + PLAYER_SIZE / 2;
       const py2 = player.y - (player.carrying ? 34 : 14);
@@ -913,6 +1490,7 @@ function loop(now) {
   const dt = Math.min((now - lastFrame) / 1000, 0.1);
   lastFrame = now;
   if (state.running && !state.paused) {
+    updateTapMovement();
     movePlayer(dt);
     updateWorld(dt);
   }
@@ -927,53 +1505,118 @@ function loop(now) {
 requestAnimationFrame(loop);
 
 /* ---------------------------------------------------------------------- */
-/* Summary                                                                 */
+/* Inspector's Report                                                     */
 /* ---------------------------------------------------------------------- */
 
-function endShift() {
+function buildRunRecord() {
+  return {
+    runId: state.runId,
+    choices: state.choiceLog,
+    miniGames: state.miniGameLog,
+    tips: Math.round(state.tips),
+    mistakes: state.mistakes,
+    overcautious: state.overcautious,
+    restaurantOpen: !state.restaurantClosed,
+    tablesServed: state.tablesServed,
+    preTestScore: state.preTestScore,
+    postTestScore: state.postTestScore
+  };
+}
+
+function persistRun() {
+  try {
+    const runs = JSON.parse(localStorage.getItem('orderup_runs') || '[]').filter(r => r.runId !== state.runId);
+    runs.push(buildRunRecord());
+    localStorage.setItem('orderup_runs', JSON.stringify(runs));
+  } catch (e) { /* localStorage unavailable — skip persistence */ }
+}
+
+function downloadResultsJSON() {
+  const data = buildRunRecord();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `orderup_run_${state.runId}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function showReport() {
   state.running = false;
   hudEl.classList.add('hidden');
-
-  let inspectorResult;
-  if (state.safety === 0) {
-    inspectorResult = "No inspector drama tonight — every safety call held up. Maple & Main stays clean on paper.";
-  } else if (state.safety === 1) {
-    inspectorResult = "An inspector happens to stop by this week. One violation gets flagged and corrected on the spot — a warning, not a shutdown.";
-  } else {
-    inspectorResult = "The inspector shows up Friday night, finds multiple violations, and the restaurant is written up — exactly what the owner warned about pre-shift.";
-  }
+  persistRun();
 
   const avgTicket = state.ticketTimes.length
     ? `${(state.ticketTimes.reduce((a, b) => a + b, 0) / state.ticketTimes.length).toFixed(1)}s`
     : '—';
 
-  const score = state.satisfaction + state.tablesServed * 3 - state.errors * 8 - state.safety * 15;
-  let grade, gradeColor;
-  if (score >= 95) { grade = "A"; gradeColor = 'var(--good)'; }
-  else if (score >= 70) { grade = "B"; gradeColor = 'var(--good)'; }
-  else if (score >= 45) { grade = "C"; gradeColor = 'var(--warn)'; }
-  else { grade = "D"; gradeColor = 'var(--bad)'; }
+  const mistakesHTML = state.mistakes.length
+    ? state.mistakes.map(m => `<div class="mistake-row">✗ ${m.what}. <span class="dim">Rule: ${m.rule}</span></div>`).join('')
+    : `<p class="dim">No safety mistakes this shift.</p>`;
+  const overcautiousHTML = state.overcautious.length
+    ? state.overcautious.map(m => `<div class="mistake-row soft">⚠ ${m.what}. <span class="dim">${m.rule}</span></div>`).join('')
+    : `<p class="dim">None.</p>`;
+  const hiddenHTML = state.hiddenReveals.map(r => `<p class="dim">${r}</p>`).join('');
 
   render(`
     <div class="card">
-      <span class="tag">Shift Summary</span>
-      <h1>Service is done.</h1>
-      <div class="grade" style="color:${gradeColor}">${grade}</div>
-      <div class="summary-row"><span>Customer Satisfaction</span><strong>${clamp(Math.round(state.satisfaction), 0, 100)}%</strong></div>
-      <div class="summary-row"><span>Tables Served</span><strong>${state.tablesServed}</strong></div>
-      <div class="summary-row"><span>Average Ticket Time</span><strong>${avgTicket}</strong></div>
-      <div class="summary-row"><span>Service Errors</span><strong>${state.errors}</strong></div>
-      <div class="summary-row"><span>Food Safety Violations</span><strong>${state.safety}</strong></div>
-      <div class="feedback ${state.safety > 0 ? 'bad' : ''}" style="margin-top:18px">
-        <span class="verdict">Health Inspector Outcome</span>
-        <p style="margin:0">${inspectorResult}</p>
+      <span class="tag">FRI 8:10 PM</span>
+      <h1>Inspector's Report</h1>
+      <div class="report-status ${state.restaurantClosed ? 'closed' : 'open'}">
+        ${state.restaurantClosed ? 'CLOSED: by order of the health department' : 'OPEN'}
       </div>
+      <div class="summary-row"><span>Tips</span><strong>$${Math.round(state.tips)}</strong></div>
+      ${state.restaurantClosed ? `<p class="dim">A big tip total means nothing if the restaurant closed.</p>` : ''}
+
+      <h2>Mistakes</h2>
+      ${mistakesHTML}
+
+      ${hiddenHTML ? `<h2>Hidden reveals</h2>${hiddenHTML}` : ''}
+
+      <h2>Calls that cost you without making anyone safer</h2>
+      ${overcautiousHTML}
+
+      <div class="summary-row" style="margin-top:14px"><span>Tables Served</span><strong>${state.tablesServed}</strong></div>
+      <div class="summary-row"><span>Average Ticket Time</span><strong>${avgTicket}</strong></div>
+
       <footer class="center">
-        <button class="btn btn-primary" id="restart-btn">Run the Shift Again</button>
+        <button class="btn btn-primary" id="post-test-btn" type="button">Take the post-test</button>
+        <button class="btn" id="download-link" type="button">Download results (JSON)</button>
       </footer>
     </div>
   `);
-  document.getElementById('restart-btn').onclick = screenIntro;
+  document.getElementById('post-test-btn').onclick = () => {
+    screenTest('post', (answers) => {
+      state.postTestAnswers = answers;
+      state.postTestScore = answers.filter((a, i) => a === TEST_QUESTIONS[i].correct).length;
+      showResultsScreen();
+    });
+  };
+  document.getElementById('download-link').onclick = () => downloadResultsJSON();
+}
+
+function showResultsScreen() {
+  persistRun();
+  const perQ = TEST_QUESTIONS.map((q, i) => `
+    <div class="result-row">
+      <p><strong>${i + 1}. ${q.q}</strong></p>
+      <p class="dim">Correct answer: ${q.choices[q.correct]}</p>
+      <p class="dim">Rule: ${q.rule}</p>
+    </div>`).join('');
+  render(`
+    <div class="card">
+      <span class="tag">Results</span>
+      <h1>Pre vs. Post</h1>
+      <div class="summary-row"><span>Pre-test</span><strong>${state.preTestScore}/${TEST_QUESTIONS.length}</strong></div>
+      <div class="summary-row"><span>Post-test</span><strong>${state.postTestScore}/${TEST_QUESTIONS.length}</strong></div>
+      <h2>Answer key</h2>
+      ${perQ}
+      <footer class="center">
+        <button class="btn btn-primary" id="again-btn" type="button">Play the shift again</button>
+      </footer>
+    </div>
+  `);
+  document.getElementById('again-btn').onclick = screenIntro;
 }
 
 /* ---------------------------------------------------------------------- */
