@@ -10,21 +10,23 @@
 
 <div id="app">
 
-  <!-- HUD: always on, three items — clock, tips, tickets waiting -->
+  <!-- HUD: always on, gray bar across the top (artist frames): phase label
+       on the left; clock, tips and tickets waiting on the right -->
   <div id="hud" class="hidden">
-    <div class="hud-item hud-left">
-      <span class="hud-label">Clock</span>
+    <div id="hud-phase" class="hud-phase">PHASE 1 · PRE-SHIFT</div>
+    <div class="hud-stats">
       <span id="stat-clock" class="hud-value">FRI 4:45 PM</span>
-    </div>
-    <div class="hud-item">
-      <span class="hud-label">Tips</span>
-      <span id="stat-tips" class="hud-value">$0</span>
-    </div>
-    <div class="hud-item hud-right">
-      <span class="hud-label">Tickets Waiting</span>
-      <span id="stat-tickets" class="hud-value">0</span>
+      <span class="hud-value">Tips <span id="stat-tips">$0</span></span>
+      <span class="hud-value">Tickets <span id="stat-tickets">0</span></span>
     </div>
   </div>
+
+  <!-- Pause / End game: bottom right, on every screen -->
+  <div id="game-controls" class="game-controls">
+    <button id="pause-btn" class="ctrl-btn" type="button">Pause game</button>
+    <button id="end-btn" class="ctrl-btn ctrl-end" type="button">End game</button>
+  </div>
+  <div id="pause-screen" class="pause-screen hidden"><div class="pause-label">Paused</div></div>
 
   <!-- Screens render here -->
   <div id="screen"></div>

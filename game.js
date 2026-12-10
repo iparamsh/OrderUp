@@ -119,12 +119,18 @@ function createTables() {
 /* State                                                                  */
 /* ---------------------------------------------------------------------- */
 
+/* GDD scoring: hidden safety score starts at 100. Minor −5, serious −15,
+   critical ends the shift (handled by the caller). Never shown during play. */
+const SAFETY_START = 100;
+const SAFETY_PENALTY = { minor: 5, serious: 15, critical: 0 };
+
 const state = {};
 
 function resetRunState() {
   Object.assign(state, {
     running: false, paused: false, pauseStart: 0, lastLog: '',
-    safety: 0, mistakes: [], overcautious: [], hiddenReveals: [],
+    lastScene: 'dining', reportShown: false,
+    safety: SAFETY_START, criticalFailure: false, mistakes: [], overcautious: [], hiddenReveals: [],
     tips: 0, tipsFrozen: false, tablesServed: 0, ticketTimes: [],
     storyClockMin: STORY_START_MIN, servicePaused: false, restaurantClosed: false,
     cookTimeMultiplier: 1, handsNeedWashing: false,
@@ -134,7 +140,7 @@ function resetRunState() {
     beat6Done: false, beat6WrongPathPending: false,
     pendingPassEvent: null,
     choiceLog: [], miniGameLog: [],
-    preTestAnswers: null, preTestScore: null, postTestAnswers: null, postTestScore: null,
+    preTestAnswers: null, preTestScore: null, preTestSkipped: false, userPaused: false, endedEarly: false, shiftStarted: false, inPostTest: false, resultsShown: false, postTestAnswers: null, postTestScore: null,
     runId: 'run_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
   });
 }
@@ -170,7 +176,11 @@ function tableSolidRect(t) { return { x: t.x + 6, y: t.y + 14, w: t.w - 12, h: t
 function playerRect() { return { x: player.x, y: player.y, w: PLAYER_SIZE, h: PLAYER_SIZE }; }
 function logEvent(msg) { state.lastLog = msg; }
 
-function addMistake(beat, what, rule) { state.mistakes.push({ beat, what, rule }); }
+function addMistake(beat, what, rule, severity = 'serious') {
+  state.mistakes.push({ beat, what, rule, severity });
+  state.safety -= SAFETY_PENALTY[severity] || 0;
+  if (severity === 'critical') state.criticalFailure = true;
+}
 function addOvercautious(beat, what, rule) { state.overcautious.push({ beat, what, rule }); }
 function addHiddenReveal(text) { if (!state.hiddenReveals.includes(text)) state.hiddenReveals.push(text); }
 function logChoice(beat, panel, pickIndex, extra) {
@@ -213,24 +223,67 @@ function ensureOverlayRoot() {
 }
 function clearOverlay() { const el = document.getElementById('overlay-root'); if (el) el.innerHTML = ''; }
 
+/* Phase label shown at the left of the HUD (artist frames). Boundaries follow
+   the beat windows in story.js. */
+function phaseLabel() {
+  if (state.reportShown) return 'END OF SHIFT';
+  const m = state.storyClockMin;
+  if (m < FLOOR_OPEN_MIN) return 'PHASE 1 · PRE-SHIFT';
+  if (m < 17 * 60 + 30) return 'PHASE 2 · DOORS OPEN';
+  if (m < 18 * 60 + 30) return 'PHASE 3 · THE BURGER TABLE';
+  if (m < 19 * 60 + 10) return 'PHASE 4 · TABLE 12';
+  if (m < 19 * 60 + 45) return 'PHASE 5 · THE RUSH';
+  return 'PHASE 6 · THE CLIMAX';
+}
+
 function updateHud() {
   hudEl.classList.remove('hidden');
+  document.getElementById('hud-phase').textContent = phaseLabel();
   document.getElementById('stat-clock').textContent = formatStoryClock(state.storyClockMin);
   document.getElementById('stat-tips').textContent = `$${Math.round(state.tips)}${state.tipsFrozen ? ' (frozen)' : ''}`;
-  document.getElementById('stat-tickets').textContent = String(ticketsWaiting());
+  document.getElementById('stat-tickets').textContent = state.reportShown ? '0' : String(ticketsWaiting());
 }
 
 /* ---------------------------------------------------------------------- */
 /* Generic story-panel engine (reuses the overlay modal)                  */
 /* ---------------------------------------------------------------------- */
 
+/* Artist sprites (assets/, cut from the artist's frames). Characters without
+   a drawing yet fall back to a plain neutral figure. */
+const CHARACTER_SPRITES = {
+  YOU: 'assets/char-you.png',
+  Jess: 'assets/char-jess.png',
+  Marco: 'assets/char-marco.png',
+  Daniel: 'assets/char-daniel.png',
+  Friend: 'assets/char-friend.png',
+  Inspector: 'assets/char-inspector.png'
+};
+const STAFF_ROLES = ['Owner', 'Manager', 'Coworker'];
+
 function renderFiguresHTML(figures) {
   if (!figures || !figures.length) return '';
-  return `<div class="figure-row">${figures.map(f => `
-    <div class="figure${f.small ? ' small' : ''}">
-      <div class="figure-shape"></div>
-      <div class="figure-name">${f.name}</div>
-    </div>`).join('')}</div>`;
+  return `<div class="figure-row count-${Math.min(figures.length, 4)}">${figures.map(f => {
+    const sprite = CHARACTER_SPRITES[f.name];
+    const role = f.name === 'Chef' ? 'chef' : STAFF_ROLES.includes(f.name) ? 'staff' : 'guest';
+    const body = sprite
+      ? `<img class="figure-sprite" src="${sprite}" alt="${f.name}" draggable="false">`
+      : `<div class="figure-generic ${role}"><div class="fg-head"></div><div class="fg-body"></div><div class="fg-legs"></div></div>`;
+    return `<div class="figure${f.small ? ' small' : ''}">${body}<div class="figure-name">${f.name}</div></div>`;
+  }).join('')}</div>`;
+}
+
+/* Which background a panel sits on: dining room by default, the kitchen pass
+   whenever the chef is in the scene, the handwash-sink wall for sink moments.
+   Panels with no people or objects keep the previous scene. */
+const SCENE_CLASSES = { dining: 'scene-dining', pass: 'scene-pass', sink: 'scene-sink' };
+function sceneFor(panel) {
+  if (panel.scene) return panel.scene;
+  const names = (panel.figures || []).map(f => f.name);
+  const speaker = panel.speech ? panel.speech.speaker : '';
+  if (names.includes('Chef') || /CHEF/.test(speaker)) return 'pass';
+  if ((panel.dashed || []).some(d => /SINK|SANITIZER/.test(d.label))) return 'sink';
+  if (!names.length && !(panel.dashed || []).length && !speaker) return state.lastScene || 'dining';
+  return 'dining';
 }
 
 function renderSpeechHTML(speech) {
@@ -258,19 +311,23 @@ function showPanel(panel, onAdvance) {
   ensureOverlayRoot();
   const root = document.getElementById('overlay-root');
   const hasChoices = !!(panel.choices && panel.choices.length);
+  const scene = sceneFor(panel);
+  state.lastScene = scene;
+  // Layout follows the artist frames: scene background, characters standing
+  // bottom-left, speech bubble and choice card stacked on the right.
   root.innerHTML = `
-    <div class="modal-overlay" id="story-overlay">
-      <div class="card modal-card story-card">
-        ${panel.time ? `<div class="story-time">${panel.time}</div>` : ''}
-        <div class="story-body">
-          ${renderFiguresHTML(panel.figures)}
-          <div class="story-right">${renderSpeechHTML(panel.speech)}</div>
-        </div>
+    <div class="modal-overlay scene ${SCENE_CLASSES[scene]}" id="story-overlay">
+      <div class="scene-figures">${renderFiguresHTML(panel.figures)}</div>
+      <div class="scene-panels">
+        ${renderSpeechHTML(panel.speech)}
         ${renderDashedBoxesHTML(panel.dashed)}
-        ${panel.prompt ? `<p class="story-prompt">${panel.prompt}</p>` : ''}
-        ${hasChoices
-          ? `<div class="choice-list">${panel.choices.map((c, i) => `<button class="btn choice-btn" data-i="${i}" type="button">${LETTERS[i]}. ${c}</button>`).join('')}</div>`
-          : `<div class="tap-hint">Tap to continue &#9656;</div>`}
+        ${(panel.prompt || hasChoices) ? `
+          <div class="scene-card">
+            ${panel.prompt ? `<p class="story-prompt">${panel.prompt}</p>` : ''}
+            ${hasChoices ? `<div class="choice-list">${panel.choices.map((c, i) => `
+              <button class="choice-btn" data-i="${i}" type="button"><span class="choice-letter">${LETTERS[i]}</span><span>${c}</span></button>`).join('')}</div>` : ''}
+          </div>` : ''}
+        ${hasChoices ? '' : `<div class="tap-hint">Tap to continue &#9656;</div>`}
       </div>
     </div>`;
 
@@ -297,13 +354,12 @@ function showPanel(panel, onAdvance) {
 
 function screenIntro() {
   resetRunState();
+  updateGameControls();
   state.running = false;
   hudEl.classList.add('hidden');
   render(`
     <div class="card">
-      <span class="tag">Order Up!</span>
-      <h1>Order Up!</h1>
-      <p class="dim">Serve fast, serve safe.</p>
+      <div class="intro-logo-plate"><img class="intro-logo" src="assets/orderuplogo.png" alt="Order Up! Serve fast, serve safe."></div>
       <p><strong>Friday Night Rush</strong> — you're a server at Maple &amp; Main, a sit-down restaurant in
       King County, Washington. It's Friday, and the dinner rush runs roughly 5–8 PM. The restaurant already
       has one bad health inspection on record, and an inspector could walk in any night this week.</p>
@@ -330,6 +386,10 @@ function screenIntro() {
       state.preTestAnswers = answers;
       state.preTestScore = answers.filter((a, i) => a === TEST_QUESTIONS[i].correct).length;
       runBeat1(openFloor);
+    }, () => {
+      // Skipped: no pre-test answers are recorded (scores stay null).
+      state.preTestSkipped = true;
+      runBeat1(openFloor);
     });
   };
 }
@@ -338,7 +398,8 @@ function screenIntro() {
 /* Pre/post test                                                          */
 /* ---------------------------------------------------------------------- */
 
-function screenTest(mode, onDone) {
+// onSkip (optional): shows a Skip button that jumps straight past the quiz.
+function screenTest(mode, onDone, onSkip) {
   let idx = 0;
   const answers = [];
   function showQ() {
@@ -351,8 +412,10 @@ function screenTest(mode, onDone) {
         <div class="choice-list">
           ${q.choices.map((c, i) => `<button class="btn choice-btn" data-i="${i}" type="button">${LETTERS[i]}. ${c}</button>`).join('')}
         </div>
+        ${onSkip ? '<footer class="center"><button class="btn" id="skip-test-btn" type="button">Skip quiz</button></footer>' : ''}
       </div>
     `);
+    if (onSkip) document.getElementById('skip-test-btn').onclick = () => onSkip();
     screenEl.querySelectorAll('.choice-btn').forEach(btn => {
       btn.onclick = () => { answers.push(Number(btn.dataset.i)); idx += 1; showQ(); };
     });
@@ -365,6 +428,8 @@ function screenTest(mode, onDone) {
 /* ---------------------------------------------------------------------- */
 
 function runBeat1(onComplete) {
+  state.shiftStarted = true;
+  updateGameControls();
   render(''); // the pre-shift dialogue plays on a clear base layer, not the last quiz question
   ensureOverlayRoot();
   showPanel(BEAT1.p1, () => {
@@ -378,7 +443,7 @@ function runBeat1(onComplete) {
         } else {
           showPanel(BEAT1.p5_nothing, () => {
             const m = (pick === 1) ? BEAT1.mistakeB : BEAT1.mistakeAC;
-            addMistake('beat1', m.what, m.rule);
+            addMistake('beat1', m.what, m.rule, m.severity);
             addHiddenReveal(BEAT1.hiddenReveal);
             beat1Marco(onComplete);
           });
@@ -473,12 +538,63 @@ function resumeWorld() {
 }
 
 /* ---------------------------------------------------------------------- */
+/* Pause game / End game buttons (bottom right)                           */
+/* ---------------------------------------------------------------------- */
+
+const controlsEl = document.getElementById('game-controls');
+const pauseBtn = document.getElementById('pause-btn');
+const endBtn = document.getElementById('end-btn');
+const pauseScreenEl = document.getElementById('pause-screen');
+
+// The buttons stay on screen everywhere (title, quiz, story scenes, floor,
+// report). The player's pause sits on top of everything: it freezes the floor
+// if the floor is running, and the sesame countdown checks it too. A story
+// pause underneath is left alone, so resuming never skips a scene.
+let worldPausedByPlayer = false;
+
+function setPlayerPause(on) {
+  if (on === state.userPaused) return;
+  state.userPaused = on;
+  if (on) {
+    worldPausedByPlayer = state.running && !state.paused;
+    if (worldPausedByPlayer) pauseWorld();
+  } else {
+    if (worldPausedByPlayer) resumeWorld();
+    worldPausedByPlayer = false;
+  }
+  updateGameControls();
+}
+
+function updateGameControls() {
+  pauseScreenEl.classList.toggle('hidden', !state.userPaused);
+  pauseBtn.textContent = state.userPaused ? 'Resume game' : 'Pause game';
+  // End game only means something once the shift has started and before the
+  // report is up (title, pre-test, report, post-test and results: disabled).
+  endBtn.disabled = !state.shiftStarted || state.reportShown || state.userPaused;
+}
+
+pauseBtn.onclick = () => setPlayerPause(!state.userPaused);
+
+// Ends the shift where it is and shows the inspector's report, which offers
+// the post-test and Quit. Open story scenes and mini-games are torn down
+// (showReport clears the overlay; the sesame timer checks endedEarly).
+endBtn.onclick = () => {
+  if (endBtn.disabled) return;
+  state.endedEarly = true;
+  logEvent('The player ended the shift early.');
+  showReport();
+};
+
+updateGameControls();
+
+/* ---------------------------------------------------------------------- */
 /* Input                                                                   */
 /* ---------------------------------------------------------------------- */
 
 const MOVE_KEYS = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'];
 
 window.addEventListener('keydown', (e) => {
+  if (state.userPaused) return;
   const k = e.key.toLowerCase();
   if (MOVE_KEYS.includes(k)) { keysDown.add(k); player.moveTarget = null; player.moveQueue = []; e.preventDefault(); }
   if (k === 'shift') keysDown.add('shift');
@@ -788,10 +904,8 @@ function settleCheck(table) {
   table.tipOverride = undefined;
   logEvent(`${table.name} settled up. Table turned.`);
 
-  if (!state.handsNeedWashing) {
-    state.handsNeedWashing = true;
-    showToast('🧼 Wash your hands before handling food again.');
-  }
+  // No reminder toast: handwashing is the player's call (GDD: no hints).
+  state.handsNeedWashing = true;
 
   if (!state.beat6Done && state.storyClockMin >= parseStoryTime('FRI 7:45 PM')) { runBeat6(false); return; }
   if (!state.beat3m4Done && !state.beat3m4Pending && state.storyClockMin >= parseStoryTime('FRI 6:05 PM')) {
@@ -822,7 +936,7 @@ function runBeat3Moment1(table) {
           finalizeOrder(table, { emoji: '🍔', name: 'Burger' });
         });
       } else {
-        addMistake('beat3', BEAT3.m1_mistake.what, BEAT3.m1_mistake.rule);
+        addMistake('beat3', BEAT3.m1_mistake.what, BEAT3.m1_mistake.rule, BEAT3.m1_mistake.severity);
         resumeWorld();
         finalizeOrder(table, { emoji: '🍔', name: 'Burger' });
       }
@@ -861,16 +975,17 @@ function runBeat3Moment3() {
     const root = document.getElementById('overlay-root');
     let tapped = null;
     root.innerHTML = `
-      <div class="modal-overlay">
-        <div class="card modal-card story-card">
-          <div class="story-time">FRI 5:50 PM</div>
-          <p>Temp the chicken sandwich before it goes out. Tap a spot to take a reading.</p>
-          <div class="chicken-shape">
-            <button class="temp-spot" data-spot="A" type="button">A</button>
-            <button class="temp-spot" data-spot="B" type="button">B</button>
+      <div class="modal-overlay scene scene-pass">
+        <div class="scene-panels">
+          <div class="scene-card">
+            <div class="task-bar"><span>Temp the chicken sandwich before it goes out. Tap a spot to take a reading.</span></div>
+            <div class="chicken-shape">
+              <button class="temp-spot" data-spot="A" type="button">A</button>
+              <button class="temp-spot" data-spot="B" type="button">B</button>
+            </div>
+            <div class="probe-readout" id="probe-readout">&mdash; &deg;F</div>
+            <button class="btn btn-primary" id="therm-continue" disabled type="button">Continue</button>
           </div>
-          <div class="probe-readout" id="probe-readout">&mdash; &deg;F</div>
-          <button class="btn btn-primary" id="therm-continue" disabled type="button">Continue</button>
         </div>
       </div>`;
     root.querySelectorAll('.temp-spot').forEach(btn => {
@@ -903,7 +1018,7 @@ function runBeat3Moment3() {
           });
         } else {
           const m = tapped === 'A' ? BEAT3.m3_mistakeThin : BEAT3.m3_mistakeUnder;
-          addMistake('beat3', m.what, m.rule);
+          addMistake('beat3', m.what, m.rule, m.severity);
           addHiddenReveal('An illness complaint was linked to it.');
           resumeWorld();
           grabTicket();
@@ -927,7 +1042,7 @@ function runBeat3Moment4() {
         });
       } else {
         const m = pick === 0 ? BEAT3.m4_mistakeA : pick === 1 ? BEAT3.m4_mistakeB : BEAT3.m4_mistakeD;
-        addMistake('beat3', m.what, m.rule);
+        addMistake('beat3', m.what, m.rule, m.severity);
         resumeWorld();
       }
     });
@@ -956,7 +1071,7 @@ function runBeat4(table) {
     showPanel(BEAT4.p2, (pick) => {
       logChoice('beat4', 'p2', pick, { correct: pick === BEAT4.p2.correctIndex });
       if (pick !== BEAT4.p2.correctIndex) {
-        addMistake('beat4', BEAT4.mistakeNoChef.what, BEAT4.mistakeNoChef.rule);
+        addMistake('beat4', BEAT4.mistakeNoChef.what, BEAT4.mistakeNoChef.rule, BEAT4.mistakeNoChef.severity);
         table.table12Compromised = true;
         resumeWorld();
         finalizeOrder(table, table.pendingOrder);
@@ -968,7 +1083,7 @@ function runBeat4(table) {
           logMiniGame('beat4', 'sesame', result);
           if (result.missed.length) {
             const m = BEAT4.mistakeSesameMissed(result.missed);
-            addMistake('beat4', m.what, m.rule);
+            addMistake('beat4', m.what, m.rule, m.severity);
             table.table12Compromised = true;
           }
           state.storyClockMin += result.decoysChecked;
@@ -987,20 +1102,29 @@ function runSesameMiniGame(onResult) {
   let secondsLeft = 20;
   let finished = false;
   const checked = new Array(SESAME_GRID.length).fill(false);
+  let drawn = false; // only fade in on the first draw; the timer redraws every second
 
   function draw() {
+    const secs = Math.max(0, secondsLeft);
     root.innerHTML = `
-      <div class="modal-overlay">
-        <div class="card modal-card story-card">
-          <div class="story-time">FRI 6:33 PM</div>
-          <h2 style="margin-top:0">${BEAT4.sesameHeader}</h2>
-          <div class="sesame-timer">${Math.max(0, secondsLeft)}s</div>
-          <div class="sesame-grid">
-            ${SESAME_GRID.map((item, i) => `<button class="sesame-item${checked[i] ? ' checked' : ''}" data-i="${i}" type="button">${item.label}</button>`).join('')}
+      <div class="modal-overlay scene scene-dining${drawn ? ' no-anim' : ''}">
+        <div class="scene-figures">${renderFiguresHTML(BEAT4.p1.figures)}</div>
+        <div class="scene-panels">
+          <div class="scene-card">
+            <div class="task-bar"><span>${BEAT4.sesameHeader}</span><span class="task-timer">0:${String(secs).padStart(2, '0')}</span></div>
+            <div class="menu-label">&mdash; MENU &mdash;</div>
+            <div class="sesame-grid">
+              ${SESAME_GRID.map((item, i) => `
+                <button class="sesame-item${checked[i] ? ' checked' : ''}" data-i="${i}" type="button">
+                  <span class="check-box">${checked[i] ? '&#10003;' : ''}</span>
+                  <span class="item-text"><strong>${item.label}</strong>${item.sub ? `<small>${item.sub}</small>` : ''}</span>
+                </button>`).join('')}
+            </div>
+            <button class="btn btn-primary" id="sesame-done" type="button">Done</button>
           </div>
-          <button class="btn btn-primary" id="sesame-done" type="button">Done</button>
         </div>
       </div>`;
+    drawn = true;
     root.querySelectorAll('.sesame-item').forEach(btn => {
       btn.onclick = () => { const i = Number(btn.dataset.i); checked[i] = !checked[i]; draw(); };
     });
@@ -1018,6 +1142,8 @@ function runSesameMiniGame(onResult) {
   }
 
   const timerHandle = setInterval(() => {
+    if (state.endedEarly) { clearInterval(timerHandle); return; } // shift ended mid-game
+    if (state.userPaused) return; // countdown holds while the player has paused
     secondsLeft -= 1;
     if (secondsLeft <= 0) { finish(); return; }
     draw();
@@ -1051,7 +1177,7 @@ function resolvePassEvent(caught) {
     });
   } else {
     if (table) {
-      addMistake('beat4', BEAT4.mistakeCrossContact.what, BEAT4.mistakeCrossContact.rule);
+      addMistake('beat4', BEAT4.mistakeCrossContact.what, BEAT4.mistakeCrossContact.rule, BEAT4.mistakeCrossContact.severity);
       table.table12Compromised = true;
     }
     state.pendingPassEvent = null;
@@ -1066,12 +1192,16 @@ function runBeat4Reaction(table) {
       logChoice('beat4', 'reaction_p2', pick, { correct: pick === BEAT4.reaction_p2.correctIndex });
       const outcomeText = pick === BEAT4.reaction_p2.correctIndex ? BEAT4.reaction_correct : BEAT4.reaction_wrong;
       if (pick !== BEAT4.reaction_p2.correctIndex) {
-        state.safety -= 25;
-        addMistake('beat4', BEAT4.mistakeDelayed911.what, BEAT4.mistakeDelayed911.rule);
+        addMistake('beat4', BEAT4.mistakeDelayed911.what, BEAT4.mistakeDelayed911.rule, BEAT4.mistakeDelayed911.severity);
       }
       table.tipOverride = 0;
       showPanel({ time: 'FRI 7:10 PM', dashed: [{ label: 'OUTCOME', caption: outcomeText }] }, () => {
-        resumeWorld();
+        // GDD: an allergic reaction is a critical failure that ends the shift
+        // early with the closure report.
+        jumpClockTo(19 * 60 + 10);
+        addMistake('beat4', BEAT4.mistakeReaction.what, BEAT4.mistakeReaction.rule, BEAT4.mistakeReaction.severity);
+        state.restaurantClosed = true;
+        showReport();
       });
     });
   });
@@ -1117,7 +1247,7 @@ function runBeat6(forced) {
             });
           } else {
             const rule = BEAT6.mistakeHotWater.rule + ' ' + (BEAT6.pickLabel[pick] || '');
-            addMistake('beat6', BEAT6.mistakeHotWater.what, rule);
+            addMistake('beat6', BEAT6.mistakeHotWater.what, rule, BEAT6.mistakeHotWater.severity);
             state.beat6WrongPathPending = true;
             resumeWorld();
           }
@@ -1323,7 +1453,8 @@ function drawExpoStation(c, now) {
   if (state.pendingPassEvent && !state.pendingPassEvent.resolved) {
     const r = cookPassRect();
     const flip = Math.sin(now / 150) > 0;
-    drawRoundedRect(c, r.x, r.y, r.w, r.h, 6, 'rgba(226,119,46,0.9)', '#1b140f');
+    // Neutral fill: the player has to notice the cook on their own (GDD: no hints).
+    drawRoundedRect(c, r.x, r.y, r.w, r.h, 6, 'rgba(243,233,223,0.9)', '#1b140f');
     c.font = `18px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#1b140f';
     c.fillText('👨‍🍳', r.x + r.w / 2 - 20, r.y + r.h / 2 + 6);
     c.font = `14px ${CANVAS_FONT}`;
@@ -1422,13 +1553,6 @@ function drawPlayer(c, now) {
     drawRoundedRect(c, barX, barY, barW * pct, barH, 2, fillColor, null);
   }
 
-  if (state.handsNeedWashing) {
-    const pulse = 0.6 + 0.4 * Math.sin(now / 250);
-    c.globalAlpha = pulse;
-    c.font = `16px ${CANVAS_FONT}`; c.textAlign = 'center'; c.fillStyle = '#f3e9df';
-    c.fillText('🧼', px - 10, py + bob - 4);
-    c.globalAlpha = 1;
-  }
 }
 
 function drawVignette(c) {
@@ -1515,10 +1639,15 @@ function buildRunRecord() {
     miniGames: state.miniGameLog,
     tips: Math.round(state.tips),
     mistakes: state.mistakes,
+    safetyScore: state.safety,
+    safetyRating: safetyRating().label,
+    criticalFailure: state.criticalFailure,
     overcautious: state.overcautious,
     restaurantOpen: !state.restaurantClosed,
     tablesServed: state.tablesServed,
     preTestScore: state.preTestScore,
+    preTestSkipped: state.preTestSkipped,
+    endedEarly: state.endedEarly,
     postTestScore: state.postTestScore
   };
 }
@@ -1541,61 +1670,88 @@ function downloadResultsJSON() {
   URL.revokeObjectURL(url);
 }
 
+/* GDD inspector-report tiers: clean 90–100, warning 75–89, written up <75.
+   A critical failure (allergic reaction) overrides the tier. */
+function safetyRating() {
+  if (state.criticalFailure) return { label: 'Critical failure', note: 'A guest had an allergic reaction. The shift ended early.' };
+  if (state.safety >= 90) return { label: 'Clean', note: 'No significant violations.' };
+  if (state.safety >= 75) return { label: 'Warning', note: 'Violations noted. A follow-up inspection may be scheduled.' };
+  return { label: 'Written up', note: 'Serious violations recorded on the inspection report.' };
+}
+
 function showReport() {
   state.running = false;
-  hudEl.classList.add('hidden');
+  state.reportShown = true;
+  clearOverlay();
+  updateHud();
   persistRun();
 
   const avgTicket = state.ticketTimes.length
     ? `${(state.ticketTimes.reduce((a, b) => a + b, 0) / state.ticketTimes.length).toFixed(1)}s`
     : '—';
 
+  const rating = safetyRating();
+  const time = formatStoryClock(state.storyClockMin);
   const mistakesHTML = state.mistakes.length
-    ? state.mistakes.map(m => `<div class="mistake-row">✗ ${m.what}. <span class="dim">Rule: ${m.rule}</span></div>`).join('')
-    : `<p class="dim">No safety mistakes this shift.</p>`;
-  const overcautiousHTML = state.overcautious.length
-    ? state.overcautious.map(m => `<div class="mistake-row soft">⚠ ${m.what}. <span class="dim">${m.rule}</span></div>`).join('')
-    : `<p class="dim">None.</p>`;
-  const hiddenHTML = state.hiddenReveals.map(r => `<p class="dim">${r}</p>`).join('');
+    ? state.mistakes.map(m => `
+        <div class="report-row">
+          <span class="report-x">&#10007;</span>
+          <div><strong>${m.what}</strong><div class="report-rule">Rule: ${m.rule}</div></div>
+        </div>`).join('')
+    : `<p class="report-rule">No safety mistakes this shift.</p>`;
+  const overcautiousHTML = state.overcautious.map(m => `
+        <div class="report-row soft">
+          <span class="report-x">!</span>
+          <div><strong>${m.what}</strong><div class="report-rule">${m.rule}</div></div>
+        </div>`).join('');
+  const hiddenHTML = state.hiddenReveals.map(r => `<p class="report-rule">${r}</p>`).join('');
 
+  // Layout follows the artist's "End of shift" frame: dimmed dining room,
+  // inspector on the left, report card on the right.
   render(`
-    <div class="card">
-      <span class="tag">FRI 8:10 PM</span>
-      <h1>Inspector's Report</h1>
-      <div class="report-status ${state.restaurantClosed ? 'closed' : 'open'}">
-        ${state.restaurantClosed ? 'CLOSED: by order of the health department' : 'OPEN'}
+    <div class="modal-overlay scene scene-dining dimmed report-scene">
+      <div class="scene-figures">${renderFiguresHTML([{ name: 'Inspector' }])}</div>
+      <div class="scene-panels">
+        <div class="scene-card report-card">
+          <div class="report-kicker">KING COUNTY &middot; FOOD ESTABLISHMENT INSPECTION</div>
+          <div class="report-head"><h1>Inspector's report</h1><span>${time}</span></div>
+          <div class="report-list">${mistakesHTML}</div>
+          ${hiddenHTML ? `<div class="report-sub">Found later</div>${hiddenHTML}` : ''}
+          ${overcautiousHTML ? `<div class="report-sub">Calls that cost you without making anyone safer</div><div class="report-list">${overcautiousHTML}</div>` : ''}
+          <div class="report-boxes">
+            <div class="report-box"><span>Tips earned</span><strong>$${Math.round(state.tips)}</strong></div>
+            <div class="report-box"><span>Safety rating</span><strong>${rating.label}</strong><small>${rating.note}</small></div>
+            <div class="report-box${state.restaurantClosed ? ' dark' : ''}"><span>Restaurant</span><strong>${state.restaurantClosed ? 'Closed' : 'Open'}</strong></div>
+            <button class="report-box report-btn" id="post-test-btn" type="button">Take the post-test</button>
+          </div>
+          <div class="report-extra">
+            Tables served: ${state.tablesServed} &middot; Average ticket time: ${avgTicket}
+            &middot; <button class="link-btn" id="download-link" type="button">Download results (JSON)</button>
+            &middot; <button class="link-btn" id="quit-link" type="button">Quit to title</button>
+          </div>
+        </div>
       </div>
-      <div class="summary-row"><span>Tips</span><strong>$${Math.round(state.tips)}</strong></div>
-      ${state.restaurantClosed ? `<p class="dim">A big tip total means nothing if the restaurant closed.</p>` : ''}
-
-      <h2>Mistakes</h2>
-      ${mistakesHTML}
-
-      ${hiddenHTML ? `<h2>Hidden reveals</h2>${hiddenHTML}` : ''}
-
-      <h2>Calls that cost you without making anyone safer</h2>
-      ${overcautiousHTML}
-
-      <div class="summary-row" style="margin-top:14px"><span>Tables Served</span><strong>${state.tablesServed}</strong></div>
-      <div class="summary-row"><span>Average Ticket Time</span><strong>${avgTicket}</strong></div>
-
-      <footer class="center">
-        <button class="btn btn-primary" id="post-test-btn" type="button">Take the post-test</button>
-        <button class="btn" id="download-link" type="button">Download results (JSON)</button>
-      </footer>
     </div>
   `);
-  document.getElementById('post-test-btn').onclick = () => {
-    screenTest('post', (answers) => {
-      state.postTestAnswers = answers;
-      state.postTestScore = answers.filter((a, i) => a === TEST_QUESTIONS[i].correct).length;
-      showResultsScreen();
-    });
-  };
+  document.getElementById('post-test-btn').onclick = startPostTest;
   document.getElementById('download-link').onclick = () => downloadResultsJSON();
+  document.getElementById('quit-link').onclick = screenIntro;
+  updateGameControls();
+}
+
+function startPostTest() {
+  hudEl.classList.add('hidden');
+  state.inPostTest = true;
+  screenTest('post', (answers) => {
+    state.inPostTest = false;
+    state.postTestAnswers = answers;
+    state.postTestScore = answers.filter((a, i) => a === TEST_QUESTIONS[i].correct).length;
+    showResultsScreen();
+  });
 }
 
 function showResultsScreen() {
+  state.resultsShown = true;
   persistRun();
   const perQ = TEST_QUESTIONS.map((q, i) => `
     <div class="result-row">
@@ -1607,7 +1763,7 @@ function showResultsScreen() {
     <div class="card">
       <span class="tag">Results</span>
       <h1>Pre vs. Post</h1>
-      <div class="summary-row"><span>Pre-test</span><strong>${state.preTestScore}/${TEST_QUESTIONS.length}</strong></div>
+      <div class="summary-row"><span>Pre-test</span><strong>${state.preTestSkipped ? 'Skipped' : `${state.preTestScore}/${TEST_QUESTIONS.length}`}</strong></div>
       <div class="summary-row"><span>Post-test</span><strong>${state.postTestScore}/${TEST_QUESTIONS.length}</strong></div>
       <h2>Answer key</h2>
       ${perQ}

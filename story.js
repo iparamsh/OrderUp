@@ -150,8 +150,8 @@ const BEAT1 = {
   p4_manager: { time: 'FRI 4:50 PM', figures: [{ name: 'Manager' }, { name: 'Jess' }],
     speech: { speaker: 'MANAGER', text: "Jess, go home. Come back once you've had no symptoms for 24 hours. Can you take two of her tables?" } },
   p5_nothing: { time: 'FRI 4:50 PM', dashed: [{ label: 'NOTHING HAPPENS', caption: "Jess works her section (or hosts, if you picked B). The shift continues normally." }] },
-  mistakeAC: { what: "Sick employee worked", rule: "No work until vomiting and diarrhea have been gone for at least 24 hours. Report symptoms to the person in charge." },
-  mistakeB: { what: "Sick employee moved to hosting", rule: "An excluded worker can't be in the restaurant at all, not even moved to hosting." },
+  mistakeAC: { severity: 'serious', what: "Sick employee worked", rule: "No work until vomiting and diarrhea have been gone for at least 24 hours. Report symptoms to the person in charge." },
+  mistakeB: { severity: 'minor', what: "Sick employee moved to hosting", rule: "An excluded worker can't be in the restaurant at all, not even moved to hosting." },
   hiddenReveal: "Three of Jess's tables called in sick the next day. The inspector linked it to a sick employee.",
   p6: { time: 'FRI 4:52 PM', figures: [{ name: 'Marco' }],
     speech: { speaker: 'MARCO', text: "I had food poisoning Tuesday, but I've been fine since Wednesday morning." },
@@ -179,7 +179,7 @@ const BEAT3 = {
     "I can do medium-rare if you're okay with the risk."
   ], correctIndex: 0 },
   m1_p3_correct: { time: 'FRI 5:30 PM', figures: [{ name: 'Parent' }], speech: { speaker: 'PARENT', text: "Fine, I guess." } },
-  m1_mistake: { what: "Medium-rare burger served off the kids' menu", rule: "No raw or undercooked food on a children's menu. The menu's consumer advisory doesn't cover the kids' menu." },
+  m1_mistake: { severity: 'serious', what: "Medium-rare burger served off the kids' menu", rule: "No raw or undercooked food on a children's menu. The menu's consumer advisory doesn't cover the kids' menu." },
 
   m2_p1: { time: 'FRI 5:34 PM', figures: [{ name: 'Guest' }],
     speech: { speaker: 'GUEST', text: "Same burger for me, medium-rare." },
@@ -189,8 +189,8 @@ const BEAT3 = {
     "Sure, medium-rare coming right up.",
     "Sure, I'll just need you to sign off on it."
   ], correctIndex: 1 },
-  m2_outcomeA: "Too cautious. The guest is annoyed and the tip drops.",
-  m2_outcomeC: "No sign-off rule exists. The guest is confused and the tip drops.",
+  m2_outcomeA: "The guest is annoyed. \"The menu says medium-rare is fine.\" The tip drops.",
+  m2_outcomeC: "The guest looks confused. \"Sign off on what?\" The tip drops.",
   m2_overcautiousA: { what: "Refused a medium-rare burger to an adult", rule: "Undercooked food is allowed for adults when the menu carries a written consumer advisory." },
   m2_overcautiousC: { what: "Asked the guest to sign off", rule: "There's no sign-off rule. The written menu advisory is what allows it." },
 
@@ -200,10 +200,10 @@ const BEAT3 = {
     "Run it to the table."
   ], correctIndex: 0 },
   m3_correct: { speaker: 'CHEF', text: "Good call." },
-  m3_mistakeUnder: { what: "Chicken served under 165°F", rule: "Poultry must reach 165°F, measured in the thickest part." },
-  m3_mistakeThin: { what: "Chicken temped at the thin edge", rule: "Poultry must reach 165°F, measured in the thickest part." },
+  m3_mistakeUnder: { severity: 'serious', what: "Chicken served under 165°F", rule: "Poultry must reach 165°F, measured in the thickest part." },
+  m3_mistakeThin: { severity: 'minor', what: "Chicken temped at the thin edge", rule: "Poultry must reach 165°F, measured in the thickest part." },
 
-  m4_p1: { time: 'FRI 6:05 PM', figures: [{ name: 'YOU' }, { name: 'Coworker' }],
+  m4_p1: { time: 'FRI 6:05 PM', scene: 'sink', figures: [{ name: 'YOU' }, { name: 'Coworker' }],
     dashed: [
       { label: 'YOUR HANDS', caption: 'Just bussed a table of dirty plates' },
       { label: 'NEXT TASK', caption: 'Bread basket + lemon wedges' },
@@ -219,9 +219,9 @@ const BEAT3 = {
     "Put on fresh gloves and grab the bread."
   ], correctIndex: 2 },
   m4_correct: "A short wait, so tickets slow a little. The bread goes out safe.",
-  m4_mistakeA: { what: "Skipped the handwash sink while it was in use", rule: "Hand sanitizer can't replace handwashing, and there are no bare hands on ready-to-eat food." },
-  m4_mistakeB: { what: "Skipped the handwash sink while it was in use", rule: "Wash hands only at a handwash sink. The 3-compartment sink is never for handwashing." },
-  m4_mistakeD: { what: "Skipped the handwash sink while it was in use", rule: "Gloves still need a handwash first." }
+  m4_mistakeA: { severity: 'minor', what: "Skipped the handwash sink while it was in use", rule: "Hand sanitizer can't replace handwashing, and there are no bare hands on ready-to-eat food." },
+  m4_mistakeB: { severity: 'minor', what: "Skipped the handwash sink while it was in use", rule: "Wash hands only at a handwash sink. The 3-compartment sink is never for handwashing." },
+  m4_mistakeD: { severity: 'minor', what: "Skipped the handwash sink while it was in use", rule: "Gloves still need a handwash first." }
 };
 
 /* ---------------------------------------------------------------------- */
@@ -229,14 +229,14 @@ const BEAT3 = {
 /* ---------------------------------------------------------------------- */
 
 const SESAME_GRID = [
-  { label: "Classic Burger · sesame bun", sesame: true },
-  { label: "Hummus Plate", sesame: true },
-  { label: "Grain Bowl · tahini dressing", sesame: true },
-  { label: "Fries · everything seasoning", sesame: true },
-  { label: "Garden Salad · poppy-seed dressing", sesame: false },
-  { label: "Chia Pudding", sesame: false },
-  { label: "Grilled Chicken", sesame: false },
-  { label: "Mac & Cheese", sesame: false }
+  { label: "Classic Burger", sub: "Sesame-seed bun", sesame: true },
+  { label: "Hummus Plate", sub: "With pita", sesame: true },
+  { label: "Grain Bowl", sub: "Tahini dressing", sesame: true },
+  { label: "Fries", sub: "Everything seasoning", sesame: true },
+  { label: "Garden Salad", sub: "Poppy-seed dressing", sesame: false },
+  { label: "Chia Pudding", sub: "Coconut milk", sesame: false },
+  { label: "Grilled Chicken", sub: "Herb rub", sesame: false },
+  { label: "Mac & Cheese", sub: "Baked", sesame: false }
 ];
 
 const BEAT4 = {
@@ -249,13 +249,13 @@ const BEAT4 = {
     "I'll put NO SESAME on the ticket so the kitchen knows.",
     "Most of our allergy guests go with the grilled chicken."
   ], correctIndex: 0 },
-  mistakeNoChef: { what: "Answered the allergy question without the chef", rule: "Don't guess. Ask the chef, and tell the chef about the allergy." },
+  mistakeNoChef: { severity: 'serious', what: "Answered the allergy question without the chef", rule: "Don't guess. Ask the chef, and tell the chef about the allergy." },
   p3: { time: 'FRI 6:32 PM', figures: [{ name: 'Chef' }],
     speech: { speaker: 'CHEF', text: "The bun has sesame. A plain bun or a lettuce wrap works. What else is the table ordering?" } },
-  sesameHeader: "Daniel's side of the table. Tap every item with sesame.",
-  mistakeSesameMissed: (missed) => ({ what: `Missed sesame in: ${missed.join(', ')}`, rule: "Sesame is a major allergen (along with milk, eggs, fish, tree nuts, wheat, peanuts, soybeans and shellfish)." }),
+  sesameHeader: "Daniel's side of the table. Tap every item that contains sesame.",
+  mistakeSesameMissed: (missed) => ({ severity: 'serious', what: `Missed sesame in: ${missed.join(', ')}`, rule: "Sesame is a major allergen (along with milk, eggs, fish, tree nuts, wheat, peanuts, soybeans and shellfish)." }),
   passCaught: { speaker: 'CHEF', text: "Good catch. Remaking it with clean tools." },
-  mistakeCrossContact: { what: "Cross-contact at the pass", rule: "Gloves, utensils, equipment and surfaces can transfer allergens." },
+  mistakeCrossContact: { severity: 'serious', what: "Cross-contact at the pass", rule: "Gloves, utensils, equipment and surfaces can transfer allergens." },
   reaction_p1: { time: 'FRI 6:55 PM', dashed: [{ label: 'TABLE 12', caption: 'Daniel is coughing and his lips are swelling.' }] },
   reaction_p2: { time: 'FRI 6:55 PM', prompt: null, choices: [
     "Give him Benadryl from the first aid kit and watch him.",
@@ -264,8 +264,9 @@ const BEAT4 = {
     "Get him water and let him step outside for air."
   ], correctIndex: 1 },
   reaction_correct: "Paramedics arrive quickly. The manager files an incident report. Still a 1-star review: 'They told my friend it was safe.'",
-  reaction_wrong: "Minutes are lost before anyone calls 911. Incident report, a 1-star review, and the safety score drops sharply.",
-  mistakeDelayed911: { what: "Delayed calling 911 during an allergic reaction", rule: "Reaction: call 911 and get medical help immediately." }
+  reaction_wrong: "Minutes are lost before anyone calls 911. The manager files an incident report, and a 1-star review follows.",
+  mistakeReaction: { severity: 'critical', what: "Allergic reaction at Table 12", rule: "Tell the chef about every allergy, flag every allergen item, and prevent cross-contact. A guest's reaction is a critical failure." },
+  mistakeDelayed911: { severity: 'serious', what: "Delayed calling 911 during an allergic reaction", rule: "Reaction: call 911 and get medical help immediately." }
 };
 
 /* ---------------------------------------------------------------------- */
@@ -274,7 +275,7 @@ const BEAT4 = {
 
 const BEAT6 = {
   p1: { time: 'FRI 7:45 PM', figures: [{ name: 'YOU' }], dashed: [{ label: 'HANDWASH SINK', caption: "Water is cold and won't warm up." }] },
-  p2: { time: 'FRI 7:45 PM', figures: [{ name: 'Coworker' }, { name: 'YOU' }],
+  p2: { time: 'FRI 7:45 PM', scene: 'sink', figures: [{ name: 'Coworker' }, { name: 'YOU' }],
     speech: { speaker: 'COWORKER', text: "Water heater's been weird all night. Just use sanitizer." } },
   p3: { time: 'FRI 7:46 PM', prompt: "What do you do?", choices: [
     "Use sanitizer for now and tell the manager after the rush.",
@@ -287,7 +288,7 @@ const BEAT6 = {
   p5_inspectorGood: { time: 'FRI 8:00 PM', figures: [{ name: 'Inspector' }, { name: 'Manager' }],
     dashed: [{ label: 'SIGN ON DOOR', caption: 'Food service paused' }],
     speech: { speaker: 'INSPECTOR', text: "You stopped service and reported it. That's what I need to see." } },
-  mistakeHotWater: { what: "Operated without hot water", rule: "In King County, operating without hot water is treated as an imminent health hazard. Wash hands only at a handwash sink with hot and cold running water. Hand sanitizer can't replace handwashing. The 3-compartment sink is never for handwashing." },
+  mistakeHotWater: { severity: 'serious', what: "Operated without hot water", rule: "In King County, operating without hot water is treated as an imminent health hazard. Wash hands only at a handwash sink with hot and cold running water. Hand sanitizer can't replace handwashing. The 3-compartment sink is never for handwashing." },
   pickLabel: { 0: 'You used hand sanitizer instead.', 1: 'You washed with cold water instead.', 2: 'You used the 3-compartment sink instead.' },
   p6_inspectorBad: { time: 'FRI 8:00 PM', figures: [{ name: 'Inspector' }],
     dashed: [{ label: 'HANDWASH SINK', caption: 'No hot water' }],
